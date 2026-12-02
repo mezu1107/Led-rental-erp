@@ -15,7 +15,6 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
-  Monitor,
   Package,
   PanelLeftClose,
   PanelLeftOpen,
@@ -145,9 +144,12 @@ export function Layout({ currentPath, navigate, children }: LayoutProps) {
             }}
             className="flex items-center gap-2.5 rounded-xl p-1 text-left"
           >
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--primary)] text-white shadow-xs">
-              <Monitor className="h-4 w-4" />
-            </div>
+            <img
+              src="/assets/aistudio/image_99f3bdb5.png"
+              alt="VisionTech LED Display Rental"
+              referrerPolicy="no-referrer"
+              className="h-9 w-9 shrink-0 rounded-xl border border-[var(--border)] bg-white object-cover shadow-2xs"
+            />
             {!isCollapsed && (
               <div className="flex flex-col leading-tight">
                 <span className="font-display text-sm font-bold tracking-tight whitespace-nowrap text-[#172554]">
@@ -164,7 +166,7 @@ export function Layout({ currentPath, navigate, children }: LayoutProps) {
               type="button"
               onClick={() => setMobileOpen(false)}
               aria-label="Close navigation menu"
-              className="rounded-lg p-1.5 hover:bg-[var(--accent)]"
+              className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl hover:bg-[var(--accent)]"
             >
               <X className="h-4 w-4" />
             </button>
@@ -192,7 +194,9 @@ export function Layout({ currentPath, navigate, children }: LayoutProps) {
                           setMobileOpen(false);
                         }}
                         title={isCollapsed ? item.title : undefined}
-                        className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-xs transition-colors whitespace-nowrap ${
+                        className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 ${
+                          isMobile ? 'py-2.5' : 'py-1.5'
+                        } text-xs transition-colors whitespace-nowrap ${
                           active
                             ? 'bg-blue-500/12 font-semibold text-[#2563EB] shadow-2xs'
                             : 'text-[#172554]/80 hover:bg-white/75 hover:text-[#172554]'
@@ -210,14 +214,37 @@ export function Layout({ currentPath, navigate, children }: LayoutProps) {
         </nav>
 
         <div className="border-t border-[var(--border)] px-3 py-2.5 text-[11px] text-[var(--muted-foreground)]">
-          {!isCollapsed ? '22 Modules + POS, Products & Invoices' : 'VT'}
+          {isMobile && user ? (
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="truncate text-xs font-semibold text-[#172554]">{user.name}</div>
+                <div className="truncate text-[11px] text-[var(--muted-foreground)]">{user.role}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileOpen(false);
+                  logout();
+                }}
+                aria-label="Sign out"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[var(--border)] bg-white px-3 text-xs font-semibold text-[#172554] hover:bg-[var(--accent)]"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Sign Out
+              </button>
+            </div>
+          ) : !isCollapsed ? (
+            '22 Modules + POS, Products & Invoices'
+          ) : (
+            'VT'
+          )}
         </div>
       </div>
     );
   };
 
   return (
-    <div className="flex min-h-screen w-full text-[#172554]">
+    <div className="flex min-h-screen w-full overflow-x-hidden text-[#172554]">
       <aside
         className={`no-print hidden shrink-0 transition-all duration-200 md:block ${
           collapsed ? 'w-[68px]' : 'w-[264px]'
@@ -229,82 +256,118 @@ export function Layout({ currentPath, navigate, children }: LayoutProps) {
       {mobileOpen && (
         <div className="no-print fixed inset-0 z-50 flex md:hidden" role="dialog" aria-modal="true">
           <div className="fixed inset-0 bg-[#0F172A]/35 backdrop-blur-xs" onClick={() => setMobileOpen(false)} />
-          <aside className="relative z-10 h-full w-[272px]">{renderSidebar(true)}</aside>
+          <aside className="relative z-10 h-full w-[280px] max-w-[84vw]">{renderSidebar(true)}</aside>
         </div>
       )}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="no-print glass-surface sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b px-4 md:px-6">
-          <div className="flex items-center gap-2.5">
+        <header className="no-print glass-surface sticky top-0 z-30 border-b">
+          {/* Mobile Top Navbar: Hamburger (Left) · Logo Only (Center) · Scan QR Icon Only (Right), Zero Text */}
+          <div className="flex h-14 items-center justify-between px-3 md:hidden">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
               aria-label="Open menu"
-              className="rounded-lg p-2 text-[var(--muted-foreground)] hover:bg-[var(--accent)] md:hidden"
+              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-[#172554] hover:bg-white/75 active:scale-95 transition-transform"
             >
-              <Menu className="h-4 w-4" />
+              <Menu className="h-5 w-5" />
             </button>
+
             <button
               type="button"
-              onClick={() => setCollapsed((c) => !c)}
-              aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              className="hidden rounded-lg p-2 text-[var(--muted-foreground)] hover:bg-[var(--accent)] md:inline-flex"
+              onClick={() => navigate('/')}
+              aria-label="VisionTech Home"
+              className="flex items-center justify-center rounded-xl p-1"
             >
-              {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+              <img
+                src="/assets/aistudio/image_99f3bdb5.png"
+                alt="VisionTech LED Display Rental"
+                referrerPolicy="no-referrer"
+                className="h-10 w-auto max-w-[140px] rounded-lg object-contain"
+              />
             </button>
-            <span className="font-display text-sm font-semibold whitespace-nowrap text-[#172554]">
-              {settings.company_name}
-            </span>
-          </div>
 
-          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setScannerOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50/90 px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-blue-100 whitespace-nowrap"
+              aria-label="Scan QR or Barcode"
+              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-blue-200 bg-blue-50/90 text-[#2563EB] hover:bg-blue-100 active:scale-95 transition-transform"
             >
-              <QrCode className="h-3.5 w-3.5" />
-              Scan Code
+              <QrCode className="h-5 w-5" />
             </button>
-            <button
-              type="button"
-              onClick={() => navigate('/pos')}
-              className="hidden items-center gap-1.5 rounded-xl border border-[var(--border)] bg-white/85 px-3 py-1.5 text-xs font-semibold text-[#172554] hover:bg-[var(--accent)] sm:inline-flex whitespace-nowrap"
-            >
-              <ShoppingCart className="h-3.5 w-3.5" />
-              POS
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/printing')}
-              className="hidden items-center gap-1.5 rounded-xl border border-[var(--border)] bg-white/85 px-3 py-1.5 text-xs font-semibold text-[#172554] hover:bg-[var(--accent)] lg:inline-flex whitespace-nowrap"
-            >
-              <Printer className="h-3.5 w-3.5" />
-              Print Hub
-            </button>
-            {user && (
-              <div className="flex items-center gap-2 border-l border-[var(--border)] pl-2.5">
-                <div className="hidden text-right text-xs leading-tight sm:block">
-                  <div className="font-semibold text-[#172554] whitespace-nowrap">{user.name}</div>
-                  <div className="text-[11px] text-[var(--muted-foreground)] whitespace-nowrap">
-                    {user.role}
+          </div>
+
+          {/* Desktop / Tablet Top Navbar */}
+          <div className="hidden h-14 items-center justify-between gap-4 px-6 md:flex">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setCollapsed((c) => !c)}
+                aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                className="inline-flex rounded-lg p-2 text-[var(--muted-foreground)] hover:bg-[var(--accent)]"
+              >
+                {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+              </button>
+              <img
+                src="/assets/aistudio/image_99f3bdb5.png"
+                alt="VisionTech LED Display Rental"
+                referrerPolicy="no-referrer"
+                className="h-8 w-8 shrink-0 rounded-lg border border-[var(--border)] bg-white object-cover"
+              />
+              <span className="font-display truncate text-sm font-semibold whitespace-nowrap text-[#172554]">
+                {settings.company_name}
+              </span>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setScannerOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50/90 px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-blue-100 whitespace-nowrap"
+              >
+                <QrCode className="h-3.5 w-3.5" />
+                Scan Code
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/pos')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-white/85 px-3 py-1.5 text-xs font-semibold text-[#172554] hover:bg-[var(--accent)] whitespace-nowrap"
+              >
+                <ShoppingCart className="h-3.5 w-3.5" />
+                POS
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/printing')}
+                className="hidden items-center gap-1.5 rounded-xl border border-[var(--border)] bg-white/85 px-3 py-1.5 text-xs font-semibold text-[#172554] hover:bg-[var(--accent)] lg:inline-flex whitespace-nowrap"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                Print Hub
+              </button>
+              {user && (
+                <div className="flex items-center gap-2 border-l border-[var(--border)] pl-2.5">
+                  <div className="text-right text-xs leading-tight">
+                    <div className="font-semibold text-[#172554] whitespace-nowrap">{user.name}</div>
+                    <div className="text-[11px] text-[var(--muted-foreground)] whitespace-nowrap">
+                      {user.role}
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={logout}
+                    aria-label="Sign out"
+                    title="Sign out"
+                    className="rounded-lg p-2 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[#172554]"
+                  >
+                    <LogOut className="h-4 w-4" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={logout}
-                  aria-label="Sign out"
-                  title="Sign out"
-                  className="rounded-lg p-2 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[#172554]"
-                >
-                  <LogOut className="h-4 w-4" />
-                </button>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         </header>
 
-        <main className="flex-1">{children}</main>
+        <main className="min-w-0 flex-1 overflow-x-hidden">{children}</main>
 
         <footer className="no-print glass-surface mt-auto border-t px-4 py-3 text-xs text-[var(--muted-foreground)] md:px-6">
           <div className="flex flex-wrap items-center justify-between gap-2">

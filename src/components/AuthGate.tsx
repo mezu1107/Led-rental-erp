@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Lock, Monitor, ShieldCheck } from 'lucide-react';
+import { Monitor } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
 export function AuthGate() {
@@ -67,9 +67,12 @@ export function AuthGate() {
       <div className="flex items-center justify-center p-6 sm:p-10">
         <div className="glass-card w-full max-w-md rounded-2xl p-7">
           <div className="mb-6 flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--primary)] text-white shadow-sm">
-              {adminClaimed ? <Lock className="h-5 w-5" /> : <ShieldCheck className="h-5 w-5" />}
-            </div>
+            <img
+              src="/assets/aistudio/image_99f3bdb5.png"
+              alt="VisionTech LED Display Rental"
+              referrerPolicy="no-referrer"
+              className="h-12 w-12 shrink-0 rounded-xl border border-[var(--border)] bg-white object-cover shadow-xs"
+            />
             <div>
               <h2 className="font-display text-xl font-semibold text-[#172554]">
                 {adminClaimed ? 'Sign In to VisionTech ERP' : 'Claim Super Admin Workspace'}
