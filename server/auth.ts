@@ -17,11 +17,59 @@ export interface AuthenticatedRequest extends Request {
 
 export const ROLE_PERMISSIONS: Record<string, string[]> = {
   'Super Admin': ['*'],
-  'Production Manager': ['dashboard', 'products', 'categories', 'bom', 'workstations', 'manufacturing', 'work_orders', 'quality', 'wastage', 'warehouse', 'raw_materials', 'stock_movements', 'employees', 'reports'],
-  'Inventory Manager': ['dashboard', 'products', 'raw_materials', 'warehouse', 'stock_movements', 'suppliers', 'purchase_orders', 'wastage', 'reports'],
-  'QC Inspector': ['dashboard', 'products', 'manufacturing', 'work_orders', 'quality', 'wastage', 'reports'],
-  'Sales Officer': ['dashboard', 'products', 'categories', 'customers', 'quotations', 'sales_orders', 'pos', 'invoices', 'reports'],
-  'Accountant': ['dashboard', 'customers', 'invoices', 'payments', 'expenses', 'suppliers', 'purchase_orders', 'employees', 'reports', 'audit_logs'],
+  'Operations Manager': [
+    'dashboard',
+    'bookings',
+    'clients',
+    'leads',
+    'products',
+    'inventory',
+    'trips',
+    'vehicle_maintenance',
+    'staff',
+    'quotations',
+    'invoices',
+    'printing',
+    'reports',
+  ],
+  'POS & Sales Officer': [
+    'dashboard',
+    'pos',
+    'bookings',
+    'clients',
+    'leads',
+    'products',
+    'inventory',
+    'quotations',
+    'invoices',
+    'payments',
+    'printing',
+  ],
+  'Finance & Accounts': [
+    'dashboard',
+    'clients',
+    'payments',
+    'vouchers',
+    'event_expenses',
+    'monthly_expenses',
+    'salaries',
+    'quotations',
+    'invoices',
+    'reports',
+    'printing',
+    'excel_backup',
+  ],
+  'Fleet & Logistics': [
+    'dashboard',
+    'bookings',
+    'products',
+    'inventory',
+    'trips',
+    'vehicle_maintenance',
+    'event_expenses',
+    'printing',
+  ],
+  'HR & Payroll': ['dashboard', 'staff', 'salaries', 'event_expenses', 'reports'],
 };
 
 export function createToken(user: AuthUser): string {
@@ -81,7 +129,7 @@ export function claimAdminPassword(password: string, name?: string, email?: stri
     throw new Error('Super Admin credentials have already been claimed.');
   }
   const hashed = hashPassword(trimmed);
-  const targetEmail = (email?.trim() || 'danish.raza@lumenforge.io').toLowerCase();
+  const targetEmail = (email?.trim() || 'danish.raza@visiontech.pk').toLowerCase();
   const targetName = name?.trim() || 'Danish Raza';
   db.prepare(
     'UPDATE system_users SET name = ?, email = ?, password_hash = ?, status = ? WHERE id = ?'
@@ -95,12 +143,12 @@ export function claimAdminPassword(password: string, name?: string, email?: stri
 export function authenticateCredentials(email: string, password: string): AuthUser | null {
   const cleanEmail = email.trim().toLowerCase();
   const envPass = process.env.ERP_ADMIN_PASSCODE?.trim();
-  if (envPass && cleanEmail === 'danish.raza@lumenforge.io') {
+  if (envPass && (cleanEmail === 'danish.raza@visiontech.pk' || cleanEmail === 'admin@visiontech.pk')) {
     if (password === envPass) {
       return {
         id: 'USR-001',
         name: 'Danish Raza',
-        email: 'danish.raza@lumenforge.io',
+        email: cleanEmail,
         role: 'Super Admin',
       };
     }

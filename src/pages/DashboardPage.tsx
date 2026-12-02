@@ -1,31 +1,20 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Activity,
   AlertTriangle,
-  ArrowRight,
-  Boxes,
-  Building2,
-  CheckCircle2,
+  ArrowUpRight,
+  CalendarCheck,
   CreditCard,
-  Factory,
   Monitor,
-  Receipt,
+  Package,
   RefreshCw,
-  ShoppingBag,
   ShoppingCart,
   TrendingUp,
-  Truck,
-  Warehouse,
 } from 'lucide-react';
 import {
-  Area,
-  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
   Cell,
-  Line,
-  LineChart,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -33,464 +22,460 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
 import { formatCompactCurrency, formatCurrency } from '../lib/format';
 import { PageHeader } from '../components/ui/PageHeader';
 import { StatusTag } from '../components/ui/StatusTag';
 
-interface DashboardData {
+interface DashboardPayload {
   kpis: {
+    activeBookings: number;
+    totalBookings: number;
+    deployedSqft: number;
     totalProducts: number;
-    totalRawMaterials: number;
-    availableStock: number;
-    lowStockAlerts: number;
-    totalSuppliers: number;
-    totalCustomers: number;
-    activePurchaseOrders: number;
-    pendingSalesOrders: number;
-    productionOrders: number;
-    productionProgress: number;
-    completedManufacturingOrders: number;
-    qcPassRate: number;
-    rejectedUnits: number;
+    totalOwnedUnits: number;
+    reservedUnits: number;
+    availableUnits: number;
+    utilizationPct: number;
+    damagedUnits: number;
+    totalClients: number;
+    openLeads: number;
+    openQuotations: number;
     totalRevenue: number;
+    paymentsCollected: number;
+    outstandingReceivables: number;
     totalExpenses: number;
-    outstandingInvoices: number;
-    pendingPayments: number;
-  };
-  alerts: {
-    lowStockProducts: Array<{ id: string; sku: string; name: string; qty: number; reorder: number }>;
-    lowStockMaterials: Array<{ id: string; sku: string; name: string; qty: number; reorder: number; unit: string }>;
+    netProfit: number;
   };
   charts: {
-    monthlyTrend: Array<{ month: string; revenue: number; expenses: number; outputUnits: number }>;
-    topProducts: Array<{ name: string; pitch: string; stock: number; soldQty: number; salesRevenue: number }>;
-    inventoryLevels: Array<{ sku: string; name: string; onHand: number; reorder: number }>;
-    qcStats: Array<{ label: string; value: number }>;
+    monthlyTrend: Array<{ month: string; revenue: number; expenses: number }>;
+    categoryBreakdown: Array<{ category: string; owned: number; reserved: number; available: number }>;
+    bookingPipeline: Array<{ status: string; count: number; value: number }>;
   };
-  recentOrders: Array<{
+  alerts: Array<{
     id: string;
-    so_number: string;
-    customer_name: string;
-    product_name: string;
-    qty: number;
+    product_code: string;
+    name: string;
+    available_quantity: number;
+    stock_quantity: number;
+  }>;
+  recentBookings: Array<{
+    id: string;
+    booking_number: string;
+    event_name: string;
+    client_name: string;
+    venue: string;
+    start_date: string;
+    total_sqft: number;
     total_amount: number;
-    delivery_date: string;
     status: string;
   }>;
-  recentMos: Array<{
+  recentPayments: Array<{
     id: string;
-    mo_number: string;
-    product_name: string;
-    quantity: number;
-    completed_qty: number;
-    priority: string;
-    due_date: string;
+    receipt_number: string;
+    client_name: string;
+    payment_date: string;
+    payment_method: string;
+    paid_amount: number;
     status: string;
   }>;
 }
 
-const QC_COLORS = ['#10b981', '#f43f5e'];
-
-function getOrderTone(status: string): 'neutral' | 'primary' | 'success' | 'warning' | 'danger' {
-  switch (status) {
-    case 'Dispatched':
-    case 'Delivered':
-    case 'Completed':
-      return 'success';
-    case 'In Production':
-    case 'In Progress':
-    case 'Confirmed':
-      return 'primary';
-    case 'QC Pending':
-    case 'Planned':
-      return 'warning';
-    default:
-      return 'neutral';
-  }
-}
+const PIE_COLORS = ['#2563EB', '#0EA5E9', '#10B981', '#F59E0B', '#6366F1'];
 
 export function DashboardPage({ navigate }: { navigate: (path: string) => void }) {
-  const [data, setData] = useState<DashboardData | null>(null);
+  const { notify } = useAuth();
+  const [data, setData] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
 
-  const loadDashboard = useCallback(async () => {
+  const load = useCallback(async () => {
     setLoading(true);
-    setError('');
     try {
-      const res = await apiRequest<DashboardData>('/dashboard');
+      const res = await apiRequest<DashboardPayload>('/dashboard');
       setData(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load dashboard metrics');
+      notify(err instanceof Error ? err.message : 'Failed to load overview metrics', 'error');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [notify]);
 
   useEffect(() => {
-    void loadDashboard();
-  }, [loadDashboard]);
+    void load();
+  }, [load]);
 
-  if (loading && !data) {
-    return (
-      <div className="p-6 space-y-4">
-        <div className="h-44 animate-pulse rounded-2xl bg-[var(--muted)]" />
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {Array.from({ length: 8 }).map((_, i) => (
-            <div key={i} className="h-24 animate-pulse rounded-xl bg-[var(--muted)]" />
-          ))}
-        </div>
-      </div>
-    );
-  }
-
-  if (error || !data) {
-    return (
-      <div className="p-6">
-        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-5 text-sm text-rose-700 dark:text-rose-300">
-          {error || 'Dashboard data unavailable'}
-        </div>
-      </div>
-    );
-  }
-
-  const { kpis, alerts, charts, recentOrders, recentMos } = data;
-
-  const primaryKpis = [
-    { label: 'Total Revenue', value: formatCompactCurrency(kpis.totalRevenue), sub: `${kpis.pendingSalesOrders} pending SOs`, icon: TrendingUp },
-    { label: 'Total Expenses', value: formatCompactCurrency(kpis.totalExpenses), sub: `${kpis.activePurchaseOrders} open POs`, icon: CreditCard },
-    { label: 'Pending Payments', value: formatCompactCurrency(kpis.pendingPayments), sub: `${kpis.outstandingInvoices} unpaid invoices`, icon: Receipt },
-    { label: 'QC Pass Rate', value: `${kpis.qcPassRate}%`, sub: `${kpis.rejectedUnits} rejected/rework units`, icon: CheckCircle2 },
-  ];
-
-  const secondaryKpis = [
-    { label: 'LED Models', value: String(kpis.totalProducts), icon: Monitor, path: '/products' },
-    { label: 'Finished Stock', value: `${kpis.availableStock} units`, icon: Warehouse, path: '/warehouse' },
-    { label: 'Raw Materials', value: String(kpis.totalRawMaterials), icon: Boxes, path: '/raw-materials' },
-    { label: 'Low Stock Alerts', value: String(kpis.lowStockAlerts), icon: AlertTriangle, path: '/raw-materials' },
-    { label: 'Production Orders', value: `${kpis.productionOrders} (${kpis.completedManufacturingOrders} done)`, icon: Factory, path: '/manufacturing-orders' },
-    { label: 'Line Progress', value: `${kpis.productionProgress}% avg`, icon: Activity, path: '/work-orders' },
-    { label: 'Suppliers', value: String(kpis.totalSuppliers), icon: Truck, path: '/purchasing' },
-    { label: 'Customers', value: String(kpis.totalCustomers), icon: Building2, path: '/customers' },
-  ];
+  const kpis = data?.kpis;
 
   return (
     <div>
       <PageHeader
-        title="Manufacturing & Supply Chain Dashboard"
-        subtitle="Real-time SMT production throughput, BOM material stock, QC yields, and B2B order cashflow"
+        title="Executive LED Rental Dashboard"
+        subtitle="Real-time screen deployment, fleet readiness, revenue collection, and stock availability"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => void loadDashboard()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-xs font-medium hover:bg-[var(--accent)] whitespace-nowrap shrink-0"
+              onClick={() => void load()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-white/85 px-3 py-2 text-xs font-medium text-[#172554] hover:bg-[var(--accent)] whitespace-nowrap"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Sync Metrics
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/bookings')}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:opacity-90 whitespace-nowrap"
+            >
+              <CalendarCheck className="h-3.5 w-3.5" />
+              Event Bookings
             </button>
             <button
               type="button"
               onClick={() => navigate('/pos')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-xs font-medium hover:bg-[var(--accent)] whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-[#2563EB] hover:bg-blue-100 whitespace-nowrap"
             >
               <ShoppingCart className="h-3.5 w-3.5" />
-              Counter POS
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/manufacturing-orders')}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-medium text-[var(--primary-foreground)] hover:opacity-90 whitespace-nowrap shrink-0"
-            >
-              <Factory className="h-3.5 w-3.5" />
-              Manufacturing Orders
+              Open POS
             </button>
           </div>
         }
       />
 
-      <div className="space-y-6 p-4 md:p-6">
-        {/* Hero Facility Banner (Glassmorphism over LED Manufacturing Facility Image) */}
-        <section className="relative overflow-hidden rounded-2xl border border-[var(--border)] bg-slate-950 text-white">
-          <img
-            src="/src/assets/images/led_facility_hero_1796220589852.jpg"
-            alt="LumenForge SMT LED Assembly Floor"
-            className="h-56 w-full object-cover opacity-50 sm:h-48"
-          />
-          <div className="absolute inset-0 bg-gradient-to-r from-slate-950/90 via-slate-950/65 to-slate-950/30" />
-          <div className="absolute inset-0 flex flex-col justify-between p-5 sm:flex-row sm:items-end sm:p-6">
-            <div className="max-w-xl">
-              <div className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/10 px-2.5 py-1 text-xs font-medium text-sky-200 backdrop-blur-md">
-                <Factory className="h-3.5 w-3.5" />
-                Live Production Floor Telemetry
+      <div className="space-y-5 p-4 md:p-6">
+        {/* Hero Operational Strip */}
+        <div className="glass-card grid grid-cols-1 overflow-hidden rounded-2xl lg:grid-cols-12">
+          <div className="relative min-h-[190px] lg:col-span-4">
+            <img
+              src="/src/assets/images/led_outdoor_p39_1796220589763.jpg"
+              alt="VisionTech Outdoor LED Screen Stage Setup"
+              className="h-full w-full object-cover"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#172554]/85 via-[#172554]/25 to-transparent" />
+            <div className="absolute inset-x-4 bottom-4 text-white">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-200">
+                Fleet Utilization
               </div>
-              <h2 className="mt-2.5 font-display text-xl font-semibold tracking-tight sm:text-2xl">
-                End-to-End LED Cabinet Fabrication & Distribution
-              </h2>
-              <p className="mt-1 text-xs text-slate-300 sm:text-sm">
-                {kpis.availableStock} finished LED cabinets ready for dispatch · {kpis.productionOrders} active production batches · {kpis.lowStockAlerts} inventory threshold alerts.
-              </p>
-            </div>
-            <div className="mt-4 flex flex-wrap gap-2 sm:mt-0">
-              <button
-                type="button"
-                onClick={() => navigate('/sales-orders')}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-slate-100 whitespace-nowrap shrink-0"
-              >
-                <ShoppingBag className="h-3.5 w-3.5" />
-                Sales & Dispatch
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate('/quality-control')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/25 bg-white/10 px-3.5 py-2 text-xs font-medium text-white backdrop-blur-md hover:bg-white/20 whitespace-nowrap shrink-0"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                72h Burn-in QC
-              </button>
+              <div className="mt-0.5 font-display text-2xl font-bold tabular-nums">
+                {kpis ? `${kpis.utilizationPct}% Active Deployment` : 'Loading...'}
+              </div>
+              <div className="text-xs text-blue-100 tabular-nums">
+                {kpis ? `${kpis.deployedSqft.toLocaleString()} Sq.Ft live on stages` : ''}
+              </div>
             </div>
           </div>
-        </section>
 
-        {/* Primary Financial & Quality KPIs (Subtle Glass Surface Strip) */}
-        <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {primaryKpis.map((item) => {
-            const Icon = item.icon;
-            return (
-              <div key={item.label} className="glass-surface rounded-xl border p-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-[var(--muted-foreground)]">{item.label}</span>
-                  <Icon className="h-4 w-4 text-[var(--primary)]" />
-                </div>
-                <div className="mt-2 font-display text-2xl font-semibold tabular-nums">{item.value}</div>
-                <div className="mt-1 text-xs text-[var(--muted-foreground)]">{item.sub}</div>
+          <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-4 lg:col-span-8 lg:p-5">
+            <div className="rounded-xl border border-[var(--border)] bg-white/80 p-3.5">
+              <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+                <span>Active Events</span>
+                <CalendarCheck className="h-4 w-4 text-[#2563EB]" />
               </div>
-            );
-          })}
-        </section>
+              <div className="mt-2 font-display text-2xl font-bold text-[#172554] tabular-nums">
+                {kpis?.activeBookings ?? '—'}
+              </div>
+              <div className="mt-1 text-[11px] text-[var(--muted-foreground)] tabular-nums">
+                {kpis?.totalBookings ?? 0} total bookings
+              </div>
+            </div>
 
-        {/* Operational KPI Matrix */}
-        <section className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8">
-          {secondaryKpis.map((k) => {
-            const Icon = k.icon;
-            return (
-              <button
-                key={k.label}
-                type="button"
-                onClick={() => navigate(k.path)}
-                className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-3 text-left transition-colors hover:border-[var(--primary)]/50 hover:bg-[var(--accent)]/40"
-              >
-                <Icon className="h-4 w-4 text-[var(--muted-foreground)]" />
-                <div className="mt-2 font-display text-base font-semibold tabular-nums truncate">
-                  {k.value}
-                </div>
-                <div className="text-[11px] text-[var(--muted-foreground)] truncate">{k.label}</div>
-              </button>
-            );
-          })}
-        </section>
+            <div className="rounded-xl border border-[var(--border)] bg-white/80 p-3.5">
+              <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+                <span>Revenue Billed</span>
+                <TrendingUp className="h-4 w-4 text-emerald-600" />
+              </div>
+              <div className="mt-2 font-display text-2xl font-bold text-[#172554] tabular-nums">
+                {kpis ? formatCompactCurrency(kpis.totalRevenue) : '—'}
+              </div>
+              <div className="mt-1 text-[11px] text-emerald-700 tabular-nums">
+                Net: {kpis ? formatCompactCurrency(kpis.netProfit) : '—'}
+              </div>
+            </div>
 
-        {/* Analytics Charts Row 1 */}
-        <section className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 lg:col-span-7">
-            <div className="mb-4 flex items-center justify-between">
+            <div className="rounded-xl border border-[var(--border)] bg-white/80 p-3.5">
+              <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+                <span>Receivables Due</span>
+                <CreditCard className="h-4 w-4 text-amber-600" />
+              </div>
+              <div className="mt-2 font-display text-2xl font-bold text-[#172554] tabular-nums">
+                {kpis ? formatCompactCurrency(kpis.outstandingReceivables) : '—'}
+              </div>
+              <div className="mt-1 text-[11px] text-[var(--muted-foreground)] tabular-nums">
+                Collected: {kpis ? formatCompactCurrency(kpis.paymentsCollected) : '—'}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-[var(--border)] bg-white/80 p-3.5">
+              <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+                <span>Available Stock</span>
+                <Package className="h-4 w-4 text-[#2563EB]" />
+              </div>
+              <div className="mt-2 font-display text-2xl font-bold text-[#172554] tabular-nums">
+                {kpis?.availableUnits ?? '—'}
+              </div>
+              <div className="mt-1 text-[11px] text-[var(--muted-foreground)] tabular-nums">
+                {kpis?.reservedUnits ?? 0} reserved · {kpis?.damagedUnits ?? 0} damaged
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Secondary KPI Row */}
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <button
+            type="button"
+            onClick={() => navigate('/products')}
+            className="glass-card rounded-2xl p-4 text-left transition-transform hover:-translate-y-0.5"
+          >
+            <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+              <span>Catalog SKUs</span>
+              <ArrowUpRight className="h-3.5 w-3.5 text-[#2563EB]" />
+            </div>
+            <div className="mt-1 font-display text-xl font-bold tabular-nums">{kpis?.totalProducts ?? 0}</div>
+            <div className="text-[11px] text-[var(--muted-foreground)]">
+              {kpis?.totalOwnedUnits ?? 0} total LED panels & controllers
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('/clients')}
+            className="glass-card rounded-2xl p-4 text-left transition-transform hover:-translate-y-0.5"
+          >
+            <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+              <span>Active Clients</span>
+              <ArrowUpRight className="h-3.5 w-3.5 text-[#2563EB]" />
+            </div>
+            <div className="mt-1 font-display text-xl font-bold tabular-nums">{kpis?.totalClients ?? 0}</div>
+            <div className="text-[11px] text-[var(--muted-foreground)]">Corporate, Wedding & Expo</div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('/leads')}
+            className="glass-card rounded-2xl p-4 text-left transition-transform hover:-translate-y-0.5"
+          >
+            <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+              <span>Open Leads</span>
+              <ArrowUpRight className="h-3.5 w-3.5 text-[#2563EB]" />
+            </div>
+            <div className="mt-1 font-display text-xl font-bold tabular-nums">{kpis?.openLeads ?? 0}</div>
+            <div className="text-[11px] text-[var(--muted-foreground)]">
+              {kpis?.openQuotations ?? 0} active quotations pending
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('/event-expenses')}
+            className="glass-card rounded-2xl p-4 text-left transition-transform hover:-translate-y-0.5"
+          >
+            <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+              <span>Total Operating Cost</span>
+              <ArrowUpRight className="h-3.5 w-3.5 text-[#2563EB]" />
+            </div>
+            <div className="mt-1 font-display text-xl font-bold tabular-nums">
+              {kpis ? formatCompactCurrency(kpis.totalExpenses) : '—'}
+            </div>
+            <div className="text-[11px] text-[var(--muted-foreground)]">Events, Fleet, Payroll & Rent</div>
+          </button>
+        </div>
+
+        {/* Charts Row */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          <div className="glass-card rounded-2xl p-4 lg:col-span-7">
+            <div className="mb-3 flex items-center justify-between">
               <div>
-                <h3 className="font-display text-base font-semibold">Revenue vs Manufacturing Expenses</h3>
-                <p className="text-xs text-[var(--muted-foreground)]">6-month cashflow trajectory across invoices, POS & factory costs</p>
+                <h2 className="font-display text-sm font-semibold text-[#172554]">
+                  Revenue vs Operating Expenses (6 Months)
+                </h2>
+                <p className="text-xs text-[var(--muted-foreground)]">
+                  Combined event invoices + POS counter turnover against operating costs
+                </p>
               </div>
-              <button
-                type="button"
-                onClick={() => navigate('/reports')}
-                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--primary)] hover:underline"
-              >
-                Full Reports <ArrowRight className="h-3 w-3" />
-              </button>
+              <Monitor className="h-4 w-4 text-[#2563EB]" />
             </div>
             <div className="h-64 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={charts.monthlyTrend}>
-                  <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
-                  <XAxis dataKey="month" tick={{ fontSize: 12 }} />
-                  <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `${Math.round(Number(v) / 1000)}k`} />
-                  <Tooltip formatter={(v) => formatCurrency(Number(v))} />
-                  <Area type="monotone" dataKey="revenue" name="Revenue" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.18} strokeWidth={2} />
-                  <Area type="monotone" dataKey="expenses" name="Expenses" stroke="#f59e0b" fill="#f59e0b" fillOpacity={0.14} strokeWidth={2} />
-                </AreaChart>
+                <BarChart data={data?.charts.monthlyTrend || []}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.25)" />
+                  <XAxis dataKey="month" tick={{ fontSize: 11, fill: '#64748B' }} />
+                  <YAxis tick={{ fontSize: 11, fill: '#64748B' }} tickFormatter={(v) => `${Math.round(Number(v) / 1000)}K`} />
+                  <Tooltip
+                    formatter={(val: unknown) => formatCurrency(Number(val) || 0)}
+                    contentStyle={{
+                      backgroundColor: 'rgba(255,255,255,0.95)',
+                      borderRadius: '12px',
+                      border: '1px solid rgba(148,163,184,0.25)',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Bar dataKey="revenue" name="Revenue" fill="#2563EB" radius={[6, 6, 0, 0]} />
+                  <Bar dataKey="expenses" name="Expenses" fill="#94A3B8" radius={[6, 6, 0, 0]} />
+                </BarChart>
               </ResponsiveContainer>
             </div>
           </div>
 
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 lg:col-span-5">
-            <div className="mb-4 flex items-center justify-between">
-              <div>
-                <h3 className="font-display text-base font-semibold">Cabinet Output Trend & QC Split</h3>
-                <p className="text-xs text-[var(--muted-foreground)]">Monthly finished cabinet volume & pass ratio</p>
-              </div>
-              <StatusTag tone="success">{kpis.qcPassRate}% Yield</StatusTag>
+          <div className="glass-card rounded-2xl p-4 lg:col-span-5">
+            <div className="mb-3">
+              <h2 className="font-display text-sm font-semibold text-[#172554]">
+                Equipment Inventory by Category
+              </h2>
+              <p className="text-xs text-[var(--muted-foreground)]">Owned LED panels, controllers & trussing share</p>
             </div>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div className="h-56 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={charts.monthlyTrend}>
-                    <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
-                    <XAxis dataKey="month" tick={{ fontSize: 11 }} />
-                    <YAxis tick={{ fontSize: 11 }} />
-                    <Tooltip />
-                    <Line type="monotone" dataKey="outputUnits" name="Cabinets" stroke="#10b981" strokeWidth={2.5} dot={{ r: 3 }} />
-                  </LineChart>
-                </ResponsiveContainer>
-              </div>
-              <div className="h-56 w-full flex flex-col items-center justify-center">
-                <ResponsiveContainer width="100%" height="85%">
-                  <PieChart>
-                    <Pie data={charts.qcStats} dataKey="value" nameKey="label" innerRadius={42} outerRadius={68} paddingAngle={3}>
-                      {charts.qcStats.map((entry, idx) => (
-                        <Cell key={entry.label} fill={QC_COLORS[idx % QC_COLORS.length]} />
-                      ))}
-                    </Pie>
-                    <Tooltip />
-                  </PieChart>
-                </ResponsiveContainer>
-                <div className="flex items-center gap-3 text-[11px] text-[var(--muted-foreground)]">
-                  <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-emerald-500" />Passed</span>
-                  <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-rose-500" />Rejected</span>
+            <div className="h-52 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <PieChart>
+                  <Pie
+                    data={data?.charts.categoryBreakdown || []}
+                    dataKey="owned"
+                    nameKey="category"
+                    innerRadius={48}
+                    outerRadius={78}
+                    paddingAngle={3}
+                  >
+                    {(data?.charts.categoryBreakdown || []).map((_, idx) => (
+                      <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
+                    ))}
+                  </Pie>
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: 'rgba(255,255,255,0.95)',
+                      borderRadius: '12px',
+                      border: '1px solid rgba(148,163,184,0.25)',
+                      fontSize: '12px',
+                    }}
+                  />
+                </PieChart>
+              </ResponsiveContainer>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {(data?.charts.categoryBreakdown || []).map((c, idx) => (
+                <div key={c.category} className="inline-flex items-center gap-1.5 text-[11px] text-[#172554]">
+                  <span
+                    className="h-2.5 w-2.5 rounded-xs"
+                    style={{ backgroundColor: PIE_COLORS[idx % PIE_COLORS.length] }}
+                  />
+                  <span>{c.category}:</span>
+                  <span className="font-mono font-semibold tabular-nums">{c.owned}</span>
                 </div>
-              </div>
+              ))}
             </div>
           </div>
-        </section>
+        </div>
 
-        {/* Analytics Charts Row 2 */}
-        <section className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 lg:col-span-6">
-            <h3 className="font-display text-base font-semibold">Top LED Cabinet Models by Sales</h3>
-            <p className="mb-4 text-xs text-[var(--muted-foreground)]">Revenue contribution & warehouse stock across LED display lines</p>
-            <div className="h-60 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={charts.topProducts}>
-                  <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
-                  <XAxis dataKey="pitch" tick={{ fontSize: 12 }} />
-                  <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `${Math.round(Number(v) / 1000)}k`} />
-                  <Tooltip formatter={(v) => formatCurrency(Number(v))} />
-                  <Bar dataKey="salesRevenue" name="Sales Revenue" fill="#3b82f6" radius={[6, 6, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 lg:col-span-6">
-            <h3 className="font-display text-base font-semibold">Raw Material & SMD Component Stock</h3>
-            <p className="mb-4 text-xs text-[var(--muted-foreground)]">Lowest on-hand electronic & cabinet components vs reorder threshold</p>
-            <div className="h-60 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={charts.inventoryLevels}>
-                  <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
-                  <XAxis dataKey="sku" tick={{ fontSize: 11 }} />
-                  <YAxis tick={{ fontSize: 11 }} />
-                  <Tooltip />
-                  <Bar dataKey="onHand" name="On Hand" fill="#10b981" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey="reorder" name="Reorder Min" fill="#f59e0b" radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-        </section>
-
-        {/* Alerts & Operational Queues */}
-        <section className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 lg:col-span-4">
+        {/* Recent Bookings, Recent Payments & Alerts */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          <div className="glass-card rounded-2xl p-4 lg:col-span-5">
             <div className="mb-3 flex items-center justify-between">
-              <h3 className="font-display text-base font-semibold">Urgent Threshold Alerts</h3>
-              <StatusTag tone={kpis.lowStockAlerts > 0 ? 'warning' : 'success'}>
-                {kpis.lowStockAlerts} flagged
-              </StatusTag>
+              <h2 className="font-display text-sm font-semibold text-[#172554]">Recent Event Bookings</h2>
+              <button
+                type="button"
+                onClick={() => navigate('/bookings')}
+                className="text-xs font-semibold text-[#2563EB] hover:underline"
+              >
+                View All
+              </button>
             </div>
-            {kpis.lowStockAlerts === 0 ? (
-              <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/8 p-4 text-xs text-emerald-700 dark:text-emerald-300">
-                All LED cabinets and SMD raw materials are above safety stock levels.
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                {alerts.lowStockMaterials.map((m) => (
-                  <div key={m.id} className="flex items-center justify-between rounded-lg border border-[var(--border)] p-3">
-                    <div className="min-w-0 pr-2">
-                      <div className="truncate text-xs font-semibold">{m.name}</div>
-                      <div className="text-[11px] text-[var(--muted-foreground)]">
-                        {m.sku} · Min {m.reorder} {m.unit}
-                      </div>
+            <div className="space-y-2">
+              {(data?.recentBookings || []).map((bk) => (
+                <div
+                  key={bk.id}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-white/75 px-3 py-2.5"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-xs font-semibold text-[#172554]">
+                      {bk.event_name}
                     </div>
-                    <StatusTag tone="danger">
-                      {m.qty} {m.unit}
+                    <div className="truncate text-[11px] text-[var(--muted-foreground)]">
+                      {bk.booking_number} · {bk.client_name} · {bk.start_date}
+                    </div>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <div className="font-mono text-xs font-semibold tabular-nums">
+                      {formatCurrency(bk.total_amount)}
+                    </div>
+                    <StatusTag
+                      tone={
+                        bk.status === 'Returned' || bk.status === 'Completed'
+                          ? 'success'
+                          : bk.status === 'Dispatched' || bk.status === 'Live Event'
+                          ? 'warning'
+                          : 'primary'
+                      }
+                    >
+                      {bk.status}
                     </StatusTag>
                   </div>
-                ))}
-                {alerts.lowStockProducts.map((p) => (
-                  <div key={p.id} className="flex items-center justify-between rounded-lg border border-[var(--border)] p-3">
-                    <div className="min-w-0 pr-2">
-                      <div className="truncate text-xs font-semibold">{p.name}</div>
-                      <div className="text-[11px] text-[var(--muted-foreground)]">
-                        {p.sku} · Reorder {p.reorder}
-                      </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="glass-card rounded-2xl p-4 lg:col-span-4">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="font-display text-sm font-semibold text-[#172554]">Latest Payment Receipts</h2>
+              <button
+                type="button"
+                onClick={() => navigate('/payments')}
+                className="text-xs font-semibold text-[#2563EB] hover:underline"
+              >
+                View All
+              </button>
+            </div>
+            <div className="space-y-2">
+              {(data?.recentPayments || []).map((pm) => (
+                <div
+                  key={pm.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-white/75 px-3 py-2.5"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-xs font-semibold text-[#172554]">{pm.client_name}</div>
+                    <div className="text-[11px] text-[var(--muted-foreground)]">
+                      {pm.receipt_number} · {pm.payment_method}
                     </div>
-                    <StatusTag tone="warning">{p.qty} left</StatusTag>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <div className="font-mono text-xs font-semibold text-emerald-700 tabular-nums">
+                      +{formatCurrency(pm.paid_amount)}
+                    </div>
+                    <div className="text-[10px] text-[var(--muted-foreground)]">{pm.payment_date.slice(0, 10)}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="glass-card rounded-2xl p-4 lg:col-span-3">
+            <div className="mb-3 flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-amber-600" />
+              <h2 className="font-display text-sm font-semibold text-[#172554]">Stock & Dispatch Alerts</h2>
+            </div>
+            {data?.alerts && data.alerts.length > 0 ? (
+              <div className="space-y-2">
+                {data.alerts.map((al) => (
+                  <div
+                    key={al.id}
+                    className="rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs"
+                  >
+                    <div className="font-semibold text-amber-900">{al.name}</div>
+                    <div className="mt-0.5 flex justify-between font-mono text-[11px] text-amber-800">
+                      <span>{al.product_code}</span>
+                      <span>
+                        {al.available_quantity} / {al.stock_quantity} avail
+                      </span>
+                    </div>
                   </div>
                 ))}
-                <button
-                  type="button"
-                  onClick={() => navigate('/purchasing')}
-                  className="mt-2 w-full rounded-lg border border-[var(--border)] py-2 text-xs font-medium hover:bg-[var(--accent)]"
-                >
-                  Open Procurement & Issue PO →
-                </button>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-xs text-emerald-800">
+                All LED screen blocks & controllers have healthy unreserved warehouse stock.
               </div>
             )}
           </div>
-
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 lg:col-span-4">
-            <div className="mb-3 flex items-center justify-between">
-              <h3 className="font-display text-base font-semibold">Recent Manufacturing Orders</h3>
-              <button type="button" onClick={() => navigate('/manufacturing-orders')} className="text-xs font-medium text-[var(--primary)] hover:underline">
-                View All
-              </button>
-            </div>
-            <div className="space-y-2.5">
-              {recentMos.map((mo) => (
-                <div key={mo.id} className="flex items-center justify-between rounded-lg border border-[var(--border)] p-3">
-                  <div className="min-w-0 pr-2">
-                    <div className="text-xs font-semibold">{mo.mo_number} · {mo.product_name}</div>
-                    <div className="text-[11px] text-[var(--muted-foreground)] tabular-nums">
-                      {mo.completed_qty}/{mo.quantity} units · Due {mo.due_date}
-                    </div>
-                  </div>
-                  <StatusTag tone={getOrderTone(mo.status)}>{mo.status}</StatusTag>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 lg:col-span-4">
-            <div className="mb-3 flex items-center justify-between">
-              <h3 className="font-display text-base font-semibold">Recent Sales Orders</h3>
-              <button type="button" onClick={() => navigate('/sales-orders')} className="text-xs font-medium text-[var(--primary)] hover:underline">
-                View All
-              </button>
-            </div>
-            <div className="space-y-2.5">
-              {recentOrders.map((so) => (
-                <div key={so.id} className="flex items-center justify-between rounded-lg border border-[var(--border)] p-3">
-                  <div className="min-w-0 pr-2">
-                    <div className="truncate text-xs font-semibold">{so.so_number} · {so.customer_name}</div>
-                    <div className="text-[11px] text-[var(--muted-foreground)] tabular-nums">
-                      {so.qty} × {so.product_name} · {formatCompactCurrency(so.total_amount)}
-                    </div>
-                  </div>
-                  <StatusTag tone={getOrderTone(so.status)}>{so.status}</StatusTag>
-                </div>
-              ))}
-            </div>
-          </div>
-        </section>
+        </div>
       </div>
     </div>
   );

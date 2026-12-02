@@ -3,7 +3,7 @@ import time
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 
-logger = logging.getLogger("lumenforge.erp")
+logger = logging.getLogger("visiontech.erp")
 
 
 class RequestLoggingMiddleware(BaseHTTPMiddleware):

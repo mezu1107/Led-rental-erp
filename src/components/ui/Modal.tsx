@@ -33,7 +33,7 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/35 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-labelledby="modal-title"
@@ -42,11 +42,11 @@ export function Modal({
       }}
     >
       <div
-        className={`w-full ${maxWidthClass} rounded-xl border border-[var(--border)] bg-[var(--card)] text-[var(--card-foreground)] shadow-xl`}
+        className={`glass-card flex max-h-[92vh] w-full flex-col ${maxWidthClass} rounded-2xl text-[#172554]`}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-[var(--border)] px-5 py-4">
+        <div className="flex shrink-0 items-start justify-between gap-4 border-b border-[var(--border)] px-5 py-4">
           <div>
-            <h2 id="modal-title" className="font-display text-base font-semibold">
+            <h2 id="modal-title" className="font-display text-base font-semibold text-[#172554]">
               {title}
             </h2>
             {description && (
@@ -57,14 +57,14 @@ export function Modal({
             type="button"
             onClick={onClose}
             aria-label="Close dialog"
-            className="rounded-md p-1.5 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"
+            className="rounded-xl p-1.5 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[#172554] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="p-5">{children}</div>
+        <div className="overflow-y-auto p-5">{children}</div>
         {footer && (
-          <div className="flex items-center justify-end gap-2 border-t border-[var(--border)] px-5 py-3.5">
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border)] bg-white/45 px-5 py-3.5 rounded-b-2xl">
             {footer}
           </div>
         )}

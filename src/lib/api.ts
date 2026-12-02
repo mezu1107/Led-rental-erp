@@ -1,5 +1,9 @@
 let memoryToken: string | null = null;
 
+const API_BASE = ((import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+
 export function setAuthToken(token: string | null): void {
   memoryToken = token;
 }
@@ -25,7 +29,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
     headers.Authorization = `Bearer ${memoryToken}`;
   }
 
-  const res = await fetch(`/api/v1${path}`, {
+  const res = await fetch(`${API_BASE}/api/v1${path}`, {
     ...options,
     headers,
   });

@@ -1,176 +1,169 @@
-/**
- * @license
- * SPDX-License-Identifier: Apache-2.0
- */
-
 import React, { useCallback, useEffect, useState } from 'react';
+import { CheckCircle2, Info, X, XCircle } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { AuthGate } from './components/AuthGate';
 import { Layout } from './components/Layout';
-import { ToastContainer } from './components/ui/ToastContainer';
 import { DashboardPage } from './pages/DashboardPage';
-import { PosCounterPage } from './pages/PosCounterPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { RolesSecurityPage } from './pages/RolesSecurityPage';
+import { PosPage } from './pages/PosPage';
+import { ProductsPage } from './pages/ProductsPage';
+import { BookingsPage } from './pages/BookingsPage';
+import { InvoicesPage, QuotationsPage } from './pages/DocumentsPages';
 import {
-  BomPage,
-  CategoriesPage,
-  ManufacturingOrdersPage,
-  ProductsPage,
-  QualityControlPage,
-  WastagePage,
-  WorkOrdersPage,
-  WorkstationsPage,
-} from './pages/ProductionModules';
+  ClientsPage,
+  EventExpensesPage,
+  MonthlyExpensesPage,
+  PaymentsPage,
+  PaymentVouchersPage,
+} from './pages/FinanceModulesPages';
 import {
-  CustomersPage,
-  EmployeesPage,
-  ExpensesPage,
-  InvoicesPaymentsPage,
-  PurchasingPage,
-  QuotationsPage,
-  RawMaterialsPage,
-  SalesOrdersPage,
-  StockMovementsPage,
-  WarehousePage,
-} from './pages/SupplySalesFinanceModules';
+  InventoryPage,
+  SalariesPage,
+  SalesLeadsPage,
+  StaffPage,
+  TripsVehiclesPage,
+  VehicleMaintenancePage,
+} from './pages/FleetHrLeadsInventoryPages';
+import {
+  BackupRestorePage,
+  CloudSystemPage,
+  ExcelBackupPage,
+  PrintingHubPage,
+  ReportsPage,
+  SettingsPage,
+  UpdatesSystemPage,
+  UsersRolesPage,
+} from './pages/SystemAdminPages';
 
-const ROUTE_TITLES: Record<string, string> = {
-  '/': 'Manufacturing Dashboard | LumenForge LED ERP',
-  '/sales-orders': 'Sales Orders & Dispatch | LumenForge LED ERP',
-  '/pos': 'Quick Counter B2B POS | LumenForge LED ERP',
-  '/quotations': 'Quotations & Estimation | LumenForge LED ERP',
-  '/products': 'LED Products & Models | LumenForge LED ERP',
-  '/categories': 'Categories & Variants | LumenForge LED ERP',
-  '/bom': 'Bill of Materials | LumenForge LED ERP',
-  '/workstations': 'Workstations & Assembly Lines | LumenForge LED ERP',
-  '/manufacturing-orders': 'Manufacturing Orders | LumenForge LED ERP',
-  '/work-orders': 'Production Work Orders | LumenForge LED ERP',
-  '/quality-control': 'Quality Control & 72h Aging | LumenForge LED ERP',
-  '/wastage': 'Rejected Units & Wastage | LumenForge LED ERP',
-  '/raw-materials': 'Raw Materials & SMD | LumenForge LED ERP',
-  '/warehouse': 'Finished Goods Warehouse | LumenForge LED ERP',
-  '/stock-movements': 'Stock Movements Ledger | LumenForge LED ERP',
-  '/purchasing': 'Suppliers & Purchase Orders | LumenForge LED ERP',
-  '/customers': 'Customers Directory | LumenForge LED ERP',
-  '/invoices': 'Invoices & Payments | LumenForge LED ERP',
-  '/expenses': 'Expenses & Operating Costing | LumenForge LED ERP',
-  '/reports': 'Reports & Analytics | LumenForge LED ERP',
-  '/employees': 'Employees & Workforce | LumenForge LED ERP',
-  '/roles': 'Roles, Users & Audit Logs | LumenForge LED ERP',
-};
+function ToastStack() {
+  const { toasts, dismissToast } = useAuth();
+  if (toasts.length === 0) return null;
 
-function normalizePath(fullPath: string): string {
-  const [pathname, search] = fullPath.split('?');
-  const cleanPath = !pathname || pathname === '/' ? '/' : pathname.replace(/\/+$/, '') || '/';
-  return search ? `${cleanPath}?${search}` : cleanPath;
+  return (
+    <div className="no-print fixed right-4 bottom-4 z-50 flex max-w-sm flex-col gap-2">
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          className="glass-card flex items-start gap-2.5 rounded-2xl px-3.5 py-2.5 text-xs text-[#172554]"
+        >
+          {t.tone === 'success' && <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />}
+          {t.tone === 'error' && <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />}
+          {t.tone === 'info' && <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#2563EB]" />}
+          <span className="flex-1 font-medium">{t.title}</span>
+          <button
+            type="button"
+            onClick={() => dismissToast(t.id)}
+            aria-label="Dismiss notification"
+            className="rounded-lg p-0.5 text-[var(--muted-foreground)] hover:text-[#172554]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
 }
 
-function RouterContent() {
+function ErpRouter() {
   const { user } = useAuth();
-  const [currentLocation, setCurrentLocation] = useState<string>(() =>
-    normalizePath(
-      typeof window !== 'undefined'
-        ? `${window.location.pathname}${window.location.search}`
-        : '/'
-    )
-  );
-
-  const [basePath] = currentLocation.split('?');
+  const [path, setPath] = useState<string>(() => window.location.pathname + window.location.search || '/');
 
   useEffect(() => {
-    const onPopState = () => {
-      setCurrentLocation(
-        normalizePath(`${window.location.pathname}${window.location.search}`)
-      );
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    const onPop = () => setPath(window.location.pathname + window.location.search || '/');
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  useEffect(() => {
-    document.title =
-      ROUTE_TITLES[basePath] ?? 'LumenForge LED Manufacturing ERP';
-  }, [basePath]);
-
-  const navigate = useCallback(
-    (targetPath: string) => {
-      const clean = normalizePath(targetPath);
-      if (clean === currentLocation) return;
-      window.history.pushState({}, '', clean);
-      setCurrentLocation(clean);
-      window.scrollTo(0, 0);
-    },
-    [currentLocation]
-  );
+  const navigate = useCallback((next: string) => {
+    const target = next.startsWith('/') ? next : `/${next}`;
+    window.history.pushState({}, '', target);
+    setPath(target);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   if (!user) {
-    return <AuthGate />;
+    return (
+      <>
+        <AuthGate />
+        <ToastStack />
+      </>
+    );
   }
+
+  const basePath = path.split('?')[0];
 
   const renderPage = () => {
     switch (basePath) {
       case '/':
         return <DashboardPage navigate={navigate} />;
-      case '/sales-orders':
-        return <SalesOrdersPage />;
       case '/pos':
-        return <PosCounterPage />;
-      case '/quotations':
-        return <QuotationsPage />;
+        return <PosPage />;
       case '/products':
         return <ProductsPage />;
-      case '/categories':
-        return <CategoriesPage />;
-      case '/bom':
-        return <BomPage />;
-      case '/workstations':
-        return <WorkstationsPage />;
-      case '/manufacturing-orders':
-        return <ManufacturingOrdersPage />;
-      case '/work-orders':
-        return <WorkOrdersPage />;
-      case '/quality-control':
-        return <QualityControlPage />;
-      case '/wastage':
-        return <WastagePage />;
-      case '/raw-materials':
-        return <RawMaterialsPage />;
-      case '/warehouse':
-        return <WarehousePage />;
-      case '/stock-movements':
-        return <StockMovementsPage />;
-      case '/purchasing':
-        return <PurchasingPage />;
-      case '/customers':
-        return <CustomersPage />;
+      case '/bookings':
+        return <BookingsPage />;
+      case '/clients':
+        return <ClientsPage />;
+      case '/payments':
+        return <PaymentsPage />;
+      case '/vouchers':
+        return <PaymentVouchersPage />;
+      case '/event-expenses':
+        return <EventExpensesPage />;
+      case '/monthly-expenses':
+        return <MonthlyExpensesPage />;
+      case '/trips':
+        return <TripsVehiclesPage />;
+      case '/vehicle-maintenance':
+        return <VehicleMaintenancePage />;
+      case '/staff':
+        return <StaffPage />;
+      case '/salaries':
+        return <SalariesPage />;
+      case '/leads':
+        return <SalesLeadsPage />;
+      case '/quotations':
+        return <QuotationsPage />;
       case '/invoices':
-        return <InvoicesPaymentsPage />;
-      case '/expenses':
-        return <ExpensesPage />;
+        return <InvoicesPage />;
+      case '/inventory':
+        return <InventoryPage />;
       case '/reports':
         return <ReportsPage />;
-      case '/employees':
-        return <EmployeesPage />;
-      case '/roles':
-        return <RolesSecurityPage />;
+      case '/excel-backup':
+        return <ExcelBackupPage />;
+      case '/backup-restore':
+        return <BackupRestorePage />;
+      case '/users-roles':
+        return <UsersRolesPage />;
+      case '/settings':
+        return <SettingsPage />;
+      case '/updates':
+        return <UpdatesSystemPage />;
+      case '/printing':
+        return <PrintingHubPage />;
+      case '/cloud-system':
+        return <CloudSystemPage />;
       default:
         return <DashboardPage navigate={navigate} />;
     }
   };
 
   return (
-    <Layout currentPath={currentLocation} navigate={navigate}>
-      {renderPage()}
-    </Layout>
+    <>
+      <Layout currentPath={path} navigate={navigate}>
+        {renderPage()}
+      </Layout>
+      <ToastStack />
+    </>
   );
 }
 
-export default function App() {
+export function App() {
   return (
     <AuthProvider>
-      <RouterContent />
-      <ToastContainer />
+      <ErpRouter />
     </AuthProvider>
   );
 }
+
+export default App;

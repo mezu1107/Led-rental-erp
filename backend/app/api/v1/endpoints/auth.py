@@ -29,7 +29,7 @@ def claim_admin(payload: ClaimAdminRequest, client: Client = Depends(get_db)):
     cfg = repo.auth_config.get_by_id("1")
     if cfg and cfg.get("admin_claimed"):
         raise HTTPException(status_code=400, detail="Super Admin credentials have already been claimed")
-    email = str(payload.email or "danish.raza@lumenforge.io").lower()
+    email = str(payload.email or "danish.raza@visiontech.pk").lower()
     name = payload.name or "Danish Raza"
     hashed = hash_password(payload.password)
     repo.users.update("USR-001", {"name": name, "email": email, "password_hash": hashed, "status": "Active"})
@@ -43,7 +43,7 @@ def claim_admin(payload: ClaimAdminRequest, client: Client = Depends(get_db)):
 def login(payload: LoginRequest, client: Client = Depends(get_db)):
     settings = get_settings()
     clean_email = str(payload.email).strip().lower()
-    if settings.erp_admin_passcode and clean_email == "danish.raza@lumenforge.io":
+    if settings.erp_admin_passcode and clean_email == "danish.raza@visiontech.pk":
         if payload.password != settings.erp_admin_passcode:
             raise HTTPException(status_code=401, detail="Invalid credentials")
         user = {"id": "USR-001", "name": "Danish Raza", "email": clean_email, "role": "Super Admin"}

@@ -1,4 +1,4 @@
--- LumenForge LED Manufacturing ERP — PostgreSQL / Supabase Migration (22 Modules)
+-- Vision Tech — Legacy LED Manufacturing Reference Migration
 -- Safe idempotent migration (CREATE TABLE IF NOT EXISTS)
 
 CREATE TABLE IF NOT EXISTS auth_config (

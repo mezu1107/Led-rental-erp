@@ -3,6 +3,7 @@ import {
   ArrowDownUp,
   ChevronLeft,
   ChevronRight,
+  Eye,
   Pencil,
   Plus,
   RefreshCw,
@@ -11,6 +12,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
+import { BarcodeQrWidget } from './BarcodeQrWidget';
 import { Modal } from './ui/Modal';
 import { PageHeader } from './ui/PageHeader';
 import { StatusTag } from './ui/StatusTag';
@@ -18,7 +20,7 @@ import { StatusTag } from './ui/StatusTag';
 export interface FieldDef {
   key: string;
   label: string;
-  type: 'text' | 'number' | 'date' | 'select' | 'checkbox' | 'password';
+  type: 'text' | 'number' | 'date' | 'select' | 'checkbox' | 'password' | 'textarea';
   required?: boolean;
   defaultValue?: string | number | boolean;
   options?: { label: string; value: string }[];
@@ -48,7 +50,6 @@ export interface RowAction<T> {
 export interface KpiSummaryItem<T> {
   label: string;
   compute: (rows: T[]) => string;
-  tone?: 'default' | 'primary' | 'success' | 'warning' | 'danger';
 }
 
 export interface ErpCrudModuleProps<T extends { id: string }> {
@@ -69,6 +70,7 @@ export interface ErpCrudModuleProps<T extends { id: string }> {
   allowDelete?: boolean;
   headerBanner?: React.ReactNode;
   extraHeaderAction?: (reload: () => Promise<void>) => React.ReactNode;
+  detailTitleKey?: string;
 }
 
 export function ErpCrudModule<T extends { id: string } & Record<string, unknown>>({
@@ -89,6 +91,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
   allowDelete = true,
   headerBanner,
   extraHeaderAction,
+  detailTitleKey,
 }: ErpCrudModuleProps<T>) {
   const { notify, hasPermission } = useAuth();
   const canMutate = hasPermission(moduleKey);
@@ -101,10 +104,11 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
   const [sortKey, setSortKey] = useState<string>(columns[0]?.key || 'id');
   const [sortAsc, setSortAsc] = useState(true);
   const [page, setPage] = useState(1);
-  const pageSize = 8;
+  const pageSize = 10;
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingRow, setEditingRow] = useState<T | null>(null);
+  const [detailRow, setDetailRow] = useState<T | null>(null);
   const [formState, setFormState] = useState<Record<string, unknown>>({});
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<T | null>(null);
@@ -256,7 +260,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
             <button
               type="button"
               onClick={() => void loadData()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-xs font-medium hover:bg-[var(--accent)] whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-white/85 px-3 py-2 text-xs font-medium text-[#172554] hover:bg-[var(--accent)] whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               Refresh
@@ -266,7 +270,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
               <button
                 type="button"
                 onClick={openCreate}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-medium text-[var(--primary-foreground)] hover:opacity-90 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-semibold text-white shadow-xs hover:opacity-90 whitespace-nowrap shrink-0"
               >
                 <Plus className="h-4 w-4" />
                 Add {entityLabel}
@@ -284,10 +288,10 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
             {kpis.map((kpi) => (
               <div
                 key={kpi.label}
-                className="glass-surface rounded-xl border p-4"
+                className="glass-card rounded-2xl p-4"
               >
                 <div className="text-xs font-medium text-[var(--muted-foreground)]">{kpi.label}</div>
-                <div className="mt-1.5 font-display text-2xl font-semibold tabular-nums">
+                <div className="mt-1.5 font-display text-2xl font-semibold text-[#172554] tabular-nums">
                   {kpi.compute(rows)}
                 </div>
               </div>
@@ -295,10 +299,10 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
           </div>
         )}
 
-        <div className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="glass-card flex flex-col gap-3 rounded-2xl p-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-1 flex-wrap items-center gap-2">
             <div className="relative min-w-[220px] flex-1 max-w-sm">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--muted-foreground)]" />
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--muted-foreground)]" />
               <input
                 type="search"
                 value={search}
@@ -307,7 +311,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                   setPage(1);
                 }}
                 placeholder={`Search ${entityLabel.toLowerCase()} records...`}
-                className="h-9 w-full rounded-md border border-[var(--input)] bg-[var(--background)] pl-8 pr-3 text-xs focus:border-[var(--ring)] focus:outline-none"
+                className="h-9 w-full rounded-xl border border-[var(--input)] bg-white pl-9 pr-3 text-xs focus:border-[var(--ring)] focus:outline-none"
               />
             </div>
 
@@ -319,7 +323,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                   setFilterVal(e.target.value);
                   setPage(1);
                 }}
-                className="h-9 rounded-md border border-[var(--input)] bg-[var(--background)] px-3 text-xs focus:border-[var(--ring)] focus:outline-none"
+                className="h-9 rounded-xl border border-[var(--input)] bg-white px-3 text-xs focus:border-[var(--ring)] focus:outline-none"
               >
                 <option value="All">All Statuses</option>
                 {filterOptions.map((opt) => (
@@ -337,16 +341,16 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
         </div>
 
         {errorMsg && (
-          <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-300">
+          <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-700">
             {errorMsg}
           </div>
         )}
 
-        <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+        <div className="glass-card overflow-hidden rounded-2xl">
           <div className="overflow-x-auto">
             <table className="w-full min-w-[780px] text-left text-sm">
               <thead>
-                <tr className="border-b border-[var(--border)] bg-[var(--muted)]/50 text-xs font-medium text-[var(--muted-foreground)]">
+                <tr className="border-b border-[var(--border)] bg-white/60 text-xs font-semibold text-[var(--muted-foreground)]">
                   {columns.map((col) => (
                     <th
                       key={col.key}
@@ -364,7 +368,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                               setSortAsc(true);
                             }
                           }}
-                          className="inline-flex items-center gap-1 hover:text-[var(--foreground)]"
+                          className="inline-flex items-center gap-1 hover:text-[#172554]"
                         >
                           <span>{col.label}</span>
                           <ArrowDownUp className="h-3 w-3 opacity-60" />
@@ -374,17 +378,15 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                       )}
                     </th>
                   ))}
-                  {(rowActions.length > 0 || (allowEdit && canMutate) || (allowDelete && canMutate)) && (
-                    <th className="px-4 py-3 text-right whitespace-nowrap">Actions</th>
-                  )}
+                  <th className="px-4 py-3 text-right whitespace-nowrap">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border)]">
+              <tbody className="divide-y divide-[var(--border)] bg-white/55">
                 {loading ? (
                   Array.from({ length: 4 }).map((_, idx) => (
                     <tr key={idx}>
                       <td colSpan={columns.length + 1} className="px-4 py-4">
-                        <div className="h-4 w-full animate-pulse rounded bg-[var(--muted)]" />
+                        <div className="h-4 w-full animate-pulse rounded bg-slate-200/70" />
                       </td>
                     </tr>
                   ))
@@ -399,7 +401,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                   </tr>
                 ) : (
                   paginatedRows.map((row) => (
-                    <tr key={row.id} className="hover:bg-[var(--muted)]/35 transition-colors">
+                    <tr key={row.id} className="hover:bg-blue-50/45 transition-colors">
                       {columns.map((col) => (
                         <td
                           key={col.key}
@@ -410,54 +412,63 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                           {col.render ? col.render(row) : String(row[col.key] ?? '—')}
                         </td>
                       ))}
-                      {(rowActions.length > 0 || (allowEdit && canMutate) || (allowDelete && canMutate)) && (
-                        <td className="px-4 py-3 text-right">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            {rowActions.map((act) => {
-                              if (act.visible && !act.visible(row)) return null;
-                              return (
-                                <button
-                                  key={act.label}
-                                  type="button"
-                                  onClick={async () => {
-                                    try {
-                                      await act.onClick(row, loadData);
-                                    } catch (err) {
-                                      notify(
-                                        err instanceof Error ? err.message : 'Action failed',
-                                        'error'
-                                      );
-                                    }
-                                  }}
-                                  className="rounded-md bg-[var(--primary)]/12 px-2.5 py-1 text-xs font-medium text-[var(--primary)] hover:bg-[var(--primary)]/20 whitespace-nowrap"
-                                >
-                                  {act.label}
-                                </button>
-                              );
-                            })}
-                            {allowEdit && canMutate && (
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setDetailRow(row)}
+                            title="View details"
+                            aria-label={`View ${row.id}`}
+                            className="rounded-lg p-1.5 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[#172554]"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                          </button>
+                          {rowActions.map((act) => {
+                            if (act.visible && !act.visible(row)) return null;
+                            return (
                               <button
+                                key={act.label}
                                 type="button"
-                                onClick={() => openEdit(row)}
-                                aria-label={`Edit ${row.id}`}
-                                className="rounded p-1.5 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                                onClick={async () => {
+                                  try {
+                                    await act.onClick(row, loadData);
+                                  } catch (err) {
+                                    notify(
+                                      err instanceof Error ? err.message : 'Action failed',
+                                      'error'
+                                    );
+                                  }
+                                }}
+                                className="rounded-lg bg-blue-50 px-2.5 py-1 text-xs font-semibold text-[#2563EB] hover:bg-blue-100 whitespace-nowrap"
                               >
-                                <Pencil className="h-3.5 w-3.5" />
+                                {act.label}
                               </button>
-                            )}
-                            {allowDelete && canMutate && (
-                              <button
-                                type="button"
-                                onClick={() => setDeleteTarget(row)}
-                                aria-label={`Delete ${row.id}`}
-                                className="rounded p-1.5 text-rose-600 dark:text-rose-400 hover:bg-rose-500/12"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      )}
+                            );
+                          })}
+                          {allowEdit && canMutate && (
+                            <button
+                              type="button"
+                              onClick={() => openEdit(row)}
+                              title="Edit record"
+                              aria-label={`Edit ${row.id}`}
+                              className="rounded-lg p-1.5 text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[#172554]"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {allowDelete && canMutate && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(row)}
+                              title="Delete record"
+                              aria-label={`Delete ${row.id}`}
+                              className="rounded-lg p-1.5 text-rose-600 hover:bg-rose-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
                     </tr>
                   ))
                 )}
@@ -466,7 +477,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
           </div>
 
           {totalPages > 1 && (
-            <div className="flex items-center justify-between border-t border-[var(--border)] px-4 py-3 text-xs">
+            <div className="flex items-center justify-between border-t border-[var(--border)] bg-white/50 px-4 py-3 text-xs">
               <span className="text-[var(--muted-foreground)] tabular-nums">
                 Showing {(Math.min(page, totalPages) - 1) * pageSize + 1}–
                 {Math.min(Math.min(page, totalPages) * pageSize, filteredAndSorted.length)} of{' '}
@@ -477,7 +488,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                   type="button"
                   disabled={page <= 1}
                   onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-2.5 py-1 hover:bg-[var(--accent)] disabled:opacity-45"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-white px-2.5 py-1 hover:bg-[var(--accent)] disabled:opacity-45"
                 >
                   <ChevronLeft className="h-3.5 w-3.5" />
                   Prev
@@ -486,7 +497,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                   type="button"
                   disabled={page >= totalPages}
                   onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                  className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-2.5 py-1 hover:bg-[var(--accent)] disabled:opacity-45"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-white px-2.5 py-1 hover:bg-[var(--accent)] disabled:opacity-45"
                 >
                   Next
                   <ChevronRight className="h-3.5 w-3.5" />
@@ -512,7 +523,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
               return (
                 <div key={f.key} className={f.colSpan2 ? 'sm:col-span-2' : ''}>
                   {f.type === 'checkbox' ? (
-                    <label className="flex cursor-pointer items-center gap-2 rounded-md border border-[var(--border)] p-2.5 text-xs font-medium">
+                    <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--border)] bg-white p-2.5 text-xs font-medium">
                       <input
                         type="checkbox"
                         checked={Boolean(formState[f.key])}
@@ -525,7 +536,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                     </label>
                   ) : (
                     <>
-                      <label className="mb-1 block text-xs font-medium">{f.label}</label>
+                      <label className="mb-1 block text-xs font-medium text-[#172554]">{f.label}</label>
                       {f.type === 'select' ? (
                         <select
                           required={f.required}
@@ -533,7 +544,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                           onChange={(e) =>
                             setFormState((prev) => ({ ...prev, [f.key]: e.target.value }))
                           }
-                          className="h-9 w-full rounded-md border border-[var(--input)] bg-[var(--background)] px-3 text-sm focus:border-[var(--ring)] focus:outline-none"
+                          className="h-9 w-full rounded-xl border border-[var(--input)] bg-white px-3 text-sm focus:border-[var(--ring)] focus:outline-none"
                         >
                           {opts.map((o) => (
                             <option key={o.value} value={o.value}>
@@ -541,6 +552,17 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                             </option>
                           ))}
                         </select>
+                      ) : f.type === 'textarea' ? (
+                        <textarea
+                          rows={2}
+                          required={f.required}
+                          value={String(formState[f.key] ?? '')}
+                          placeholder={f.placeholder}
+                          onChange={(e) =>
+                            setFormState((prev) => ({ ...prev, [f.key]: e.target.value }))
+                          }
+                          className="w-full rounded-xl border border-[var(--input)] bg-white p-2.5 text-sm focus:border-[var(--ring)] focus:outline-none"
+                        />
                       ) : (
                         <input
                           type={f.type}
@@ -554,7 +576,7 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
                               [f.key]: f.type === 'number' ? Number(e.target.value) : e.target.value,
                             }))
                           }
-                          className="h-9 w-full rounded-md border border-[var(--input)] bg-[var(--background)] px-3 text-sm tabular-nums focus:border-[var(--ring)] focus:outline-none"
+                          className="h-9 w-full rounded-xl border border-[var(--input)] bg-white px-3 text-sm tabular-nums focus:border-[var(--ring)] focus:outline-none"
                         />
                       )}
                     </>
@@ -567,19 +589,63 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
             <button
               type="button"
               onClick={() => setModalOpen(false)}
-              className="rounded-lg border border-[var(--border)] px-4 py-2 text-xs font-medium hover:bg-[var(--accent)]"
+              className="rounded-xl border border-[var(--border)] bg-white px-4 py-2 text-xs font-medium hover:bg-[var(--accent)]"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-medium text-[var(--primary-foreground)] hover:opacity-90 disabled:opacity-60"
+              className="rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-60"
             >
               {saving ? 'Saving...' : editingRow ? 'Save Changes' : `Create ${entityLabel}`}
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* View Individual Record Details Modal */}
+      <Modal
+        open={!!detailRow}
+        onClose={() => setDetailRow(null)}
+        title={`${entityLabel} Details${detailTitleKey && detailRow ? ` · ${String(detailRow[detailTitleKey] ?? '')}` : ''}`}
+        description="Full database record inspection"
+        maxWidthClass="max-w-2xl"
+        footer={
+          <button
+            type="button"
+            onClick={() => setDetailRow(null)}
+            className="rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-semibold text-white hover:opacity-90"
+          >
+            Close
+          </button>
+        }
+      >
+        {detailRow && (
+          <div className="space-y-4">
+            {Boolean(detailRow.qr_code_value) && (
+              <BarcodeQrWidget
+                qrValue={String(detailRow.qr_code_value)}
+                barcodeValue={detailRow.barcode ? String(detailRow.barcode) : undefined}
+                title="Scannable Asset / Record Identifier"
+              />
+            )}
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {Object.entries(detailRow)
+                .filter(([k]) => k !== 'items_json' && k !== 'snapshot_json' && k !== 'allocations')
+                .map(([key, val]) => (
+                  <div key={key} className="rounded-xl border border-[var(--border)] bg-white/75 px-3 py-2">
+                    <div className="text-[11px] font-medium uppercase tracking-wide text-[var(--muted-foreground)]">
+                      {key.replace(/_/g, ' ')}
+                    </div>
+                    <div className="mt-0.5 break-words text-xs font-semibold text-[#172554]">
+                      {String(val ?? '—')}
+                    </div>
+                  </div>
+                ))}
+            </div>
+          </div>
+        )}
       </Modal>
 
       {/* Delete Confirmation Modal */}
@@ -593,21 +659,21 @@ export function ErpCrudModule<T extends { id: string } & Record<string, unknown>
             <button
               type="button"
               onClick={() => setDeleteTarget(null)}
-              className="rounded-lg border border-[var(--border)] px-4 py-2 text-xs font-medium hover:bg-[var(--accent)]"
+              className="rounded-xl border border-[var(--border)] bg-white px-4 py-2 text-xs font-medium hover:bg-[var(--accent)]"
             >
               Cancel
             </button>
             <button
               type="button"
               onClick={handleConfirmDelete}
-              className="rounded-lg bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-700"
+              className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700"
             >
               Delete Record
             </button>
           </>
         }
       >
-        <div className="text-sm">
+        <div className="text-sm text-[#172554]">
           Are you sure you want to delete <StatusTag tone="danger">{deleteTarget?.id}</StatusTag>?
         </div>
       </Modal>

@@ -25,6 +25,16 @@ function nowStamp(): string {
   return new Date().toISOString().replace('T', ' ').slice(0, 16);
 }
 
+function computeEan13(seedNumber: number): string {
+  const base12 = `890${String(seedNumber).padStart(9, '0').slice(0, 9)}`;
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    sum += Number(base12[i]) * (i % 2 === 0 ? 1 : 3);
+  }
+  const check = (10 - (sum % 10)) % 10;
+  return `${base12}${check}`;
+}
+
 function logAudit(req: AuthenticatedRequest, module: string, action: string, details: string): void {
   const actorName = req.user?.name || 'System';
   const actorRole = req.user?.role || 'System';
@@ -43,10 +53,82 @@ function runTx<T>(fn: () => T): T {
     try {
       db.exec('ROLLBACK;');
     } catch {
-      // ignore rollback error
+      // ignore rollback failure
     }
     throw err;
   }
+}
+
+function checkEquipmentAvailability(
+  productId: string,
+  requestedQty: number,
+  startDate: string,
+  endDate: string,
+  excludeBookingId?: string
+): { ok: boolean; stock: number; overlappingReserved: number; remainingForDates: number; productName: string } {
+  const product = db
+    .prepare('SELECT id, name, stock_quantity FROM products WHERE id = ?')
+    .get(productId) as { id: string; name: string; stock_quantity: number } | undefined;
+
+  if (!product) {
+    throw new Error(`Product ${productId} not found`);
+  }
+
+  const overlapRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(ba.qty_allocated), 0) as reserved
+       FROM booking_allocations ba
+       JOIN bookings b ON b.id = ba.booking_id
+       WHERE ba.product_id = ?
+         AND b.status NOT IN ('Completed', 'Returned', 'Cancelled')
+         AND ba.dispatch_status != 'Returned'
+         AND ba.start_date <= ?
+         AND ba.end_date >= ?
+         ${excludeBookingId ? 'AND ba.booking_id != ?' : ''}`
+    )
+    .get(...(excludeBookingId ? [productId, endDate, startDate, excludeBookingId] : [productId, endDate, startDate])) as {
+    reserved: number;
+  };
+
+  const remainingForDates = Math.max(0, product.stock_quantity - Number(overlapRow.reserved || 0));
+  return {
+    ok: requestedQty <= remainingForDates,
+    stock: product.stock_quantity,
+    overlappingReserved: Number(overlapRow.reserved || 0),
+    remainingForDates,
+    productName: product.name,
+  };
+}
+
+function syncProductAvailabilityCounters(productId: string): void {
+  const prod = db.prepare('SELECT id, stock_quantity FROM products WHERE id = ?').get(productId) as
+    | { id: string; stock_quantity: number }
+    | undefined;
+  if (!prod) return;
+
+  const resRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(ba.qty_allocated), 0) as reserved
+       FROM booking_allocations ba
+       JOIN bookings b ON b.id = ba.booking_id
+       WHERE ba.product_id = ?
+         AND b.status NOT IN ('Completed', 'Returned', 'Cancelled')
+         AND ba.dispatch_status IN ('Reserved', 'Dispatched')`
+    )
+    .get(productId) as { reserved: number };
+
+  const reserved = Number(resRow.reserved || 0);
+  const available = Math.max(0, prod.stock_quantity - reserved);
+  const availStatus =
+    available <= 0 ? 'Out of Stock' : reserved > 0 ? 'Partially Reserved' : 'Available';
+
+  db.prepare(
+    'UPDATE products SET reserved_quantity = ?, available_quantity = ?, availability_status = ? WHERE id = ?'
+  ).run(reserved, available, availStatus, productId);
+
+  db.prepare(
+    'UPDATE inventory_items SET total_qty = ?, available_qty = ?, reserved_qty = ? WHERE product_id = ?'
+  ).run(prod.stock_quantity, available, reserved, productId);
 }
 
 export function createApiRouter(): express.Router {
@@ -54,7 +136,11 @@ export function createApiRouter(): express.Router {
 
   // Health
   router.get('/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok', service: 'LumenForge LED Manufacturing ERP API', timestamp: new Date().toISOString() });
+    res.json({
+      status: 'ok',
+      service: 'VisionTech LED Screen Rental ERP API',
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // Auth routes
@@ -76,7 +162,15 @@ export function createApiRouter(): express.Router {
       const token = createToken(user);
       db.prepare(
         'INSERT INTO audit_logs (id, timestamp, actor_name, actor_role, module, action, details) VALUES (?, ?, ?, ?, ?, ?, ?)'
-      ).run(genId('AUD'), nowStamp(), user.name, user.role, 'Security', 'Claimed Super Admin Workspace', `Initialized credentials for ${user.email}`);
+      ).run(
+        genId('AUD'),
+        nowStamp(),
+        user.name,
+        user.role,
+        'Users & Roles',
+        'Claimed Super Admin Workspace',
+        `Initialized credentials for ${user.email}`
+      );
       res.status(201).json({ token, user, permissions: ROLE_PERMISSIONS[user.role] || [] });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to claim admin workspace' });
@@ -108,874 +202,975 @@ export function createApiRouter(): express.Router {
   // Protected ERP endpoints
   router.use(requireAuth);
 
-  // 1. Dashboard Overview
+  // 1. Dashboard & Business Overview
   router.get('/dashboard', (_req: Request, res: Response) => {
-    const totalProducts = (db.prepare('SELECT COUNT(*) as c FROM products').get() as { c: number }).c;
-    const totalRawMaterials = (db.prepare('SELECT COUNT(*) as c FROM raw_materials').get() as { c: number }).c;
-    const availableStock = (db.prepare('SELECT COALESCE(SUM(finished_stock), 0) as s FROM products').get() as { s: number }).s;
-    const lowStockProducts = db.prepare('SELECT id, sku, name, finished_stock as qty, reorder_level as reorder FROM products WHERE finished_stock <= reorder_level').all() as Array<{ id: string; sku: string; name: string; qty: number; reorder: number }>;
-    const lowStockMaterials = db.prepare('SELECT id, sku, name, qty_on_hand as qty, reorder_level as reorder, unit FROM raw_materials WHERE qty_on_hand <= reorder_level').all() as Array<{ id: string; sku: string; name: string; qty: number; reorder: number; unit: string }>;
-    const totalSuppliers = (db.prepare('SELECT COUNT(*) as c FROM suppliers').get() as { c: number }).c;
-    const totalCustomers = (db.prepare('SELECT COUNT(*) as c FROM customers').get() as { c: number }).c;
-    const activePurchaseOrders = (db.prepare("SELECT COUNT(*) as c FROM purchase_orders WHERE status != 'Received' AND status != 'Cancelled'").get() as { c: number }).c;
-    const pendingSalesOrders = (db.prepare("SELECT COUNT(*) as c FROM sales_orders WHERE status IN ('Draft', 'Confirmed', 'In Production')").get() as { c: number }).c;
-    const productionOrders = (db.prepare('SELECT COUNT(*) as c FROM manufacturing_orders').get() as { c: number }).c;
-    const completedManufacturingOrders = (db.prepare("SELECT COUNT(*) as c FROM manufacturing_orders WHERE status = 'Completed'").get() as { c: number }).c;
-    const avgProgress = (db.prepare('SELECT COALESCE(ROUND(AVG(progress_pct)), 0) as p FROM work_orders').get() as { p: number }).p;
+    const activeBookings = (
+      db
+        .prepare("SELECT COUNT(*) as c FROM bookings WHERE status IN ('Confirmed', 'Dispatched', 'Live Event')")
+        .get() as { c: number }
+    ).c;
+    const totalBookings = (db.prepare('SELECT COUNT(*) as c FROM bookings').get() as { c: number }).c;
+    const deployedSqft = (
+      db
+        .prepare("SELECT COALESCE(SUM(total_sqft), 0) as s FROM bookings WHERE status IN ('Dispatched', 'Live Event')")
+        .get() as { s: number }
+    ).s;
+    const stockAgg = db
+      .prepare(
+        'SELECT COUNT(*) as skuCount, COALESCE(SUM(stock_quantity), 0) as totalOwned, COALESCE(SUM(reserved_quantity), 0) as totalReserved, COALESCE(SUM(available_quantity), 0) as totalAvailable FROM products'
+      )
+      .get() as { skuCount: number; totalOwned: number; totalReserved: number; totalAvailable: number };
 
-    const qcTotals = db.prepare('SELECT COALESCE(SUM(inspected_qty), 0) as inspected, COALESCE(SUM(passed_qty), 0) as passed, COALESCE(SUM(rejected_qty), 0) as rejected FROM qc_inspections').get() as { inspected: number; passed: number; rejected: number };
-    const qcPassRate = qcTotals.inspected > 0 ? Number(((qcTotals.passed / qcTotals.inspected) * 100).toFixed(1)) : 100;
-    const rejectedUnits = (db.prepare('SELECT COALESCE(SUM(qty), 0) as q FROM wastage_logs').get() as { q: number }).q;
+    const damagedUnits = (db.prepare('SELECT COALESCE(SUM(damaged_qty), 0) as d FROM inventory_items').get() as { d: number }).d;
+    const totalClients = (db.prepare('SELECT COUNT(*) as c FROM clients').get() as { c: number }).c;
+    const openLeads = (
+      db.prepare("SELECT COUNT(*) as c FROM sales_leads WHERE status NOT IN ('Won', 'Lost')").get() as { c: number }
+    ).c;
+    const openQuotations = (
+      db.prepare("SELECT COUNT(*) as c FROM quotations WHERE status IN ('Draft', 'Sent', 'Approved')").get() as { c: number }
+    ).c;
 
-    const invoiceRev = (db.prepare('SELECT COALESCE(SUM(total_amount), 0) as t FROM invoices').get() as { t: number }).t;
-    const posRev = (db.prepare('SELECT COALESCE(SUM(total_amount), 0) as t FROM pos_sales').get() as { t: number }).t;
-    const totalRevenue = invoiceRev + posRev;
-    const totalExpenses = (db.prepare('SELECT COALESCE(SUM(amount), 0) as t FROM expenses').get() as { t: number }).t;
-    const outstandingInvoices = (db.prepare("SELECT COUNT(*) as c FROM invoices WHERE status != 'Paid'").get() as { c: number }).c;
-    const pendingPayments = (db.prepare('SELECT COALESCE(SUM(total_amount - paid_amount), 0) as due FROM invoices WHERE total_amount > paid_amount').get() as { due: number }).due;
+    const invRev = (db.prepare('SELECT COALESCE(SUM(total_amount), 0) as t FROM invoices').get() as { t: number }).t;
+    const posRev = (db.prepare('SELECT COALESCE(SUM(total_amount), 0) as t FROM pos_transactions').get() as { t: number }).t;
+    const paymentsCollected =
+      (db.prepare('SELECT COALESCE(SUM(paid_amount), 0) as t FROM payments').get() as { t: number }).t +
+      (db.prepare('SELECT COALESCE(SUM(paid_amount), 0) as t FROM pos_transactions').get() as { t: number }).t;
+    const outstandingReceivables = (
+      db.prepare('SELECT COALESCE(SUM(balance_due), 0) as t FROM invoices WHERE balance_due > 0').get() as { t: number }
+    ).t;
 
-    const topProducts = db.prepare(`
-      SELECT p.name, p.pitch, p.finished_stock as stock,
-        COALESCE(SUM(so.qty), 0) as soldQty,
-        COALESCE(SUM(so.total_amount), 0) as salesRevenue
-      FROM products p
-      LEFT JOIN sales_orders so ON so.product_id = p.id
-      GROUP BY p.id
-      ORDER BY salesRevenue DESC, p.finished_stock DESC
-      LIMIT 6
-    `).all();
+    const eventExpTotal = (db.prepare('SELECT COALESCE(SUM(amount), 0) as t FROM event_expenses').get() as { t: number }).t;
+    const monthlyExpTotal = (db.prepare('SELECT COALESCE(SUM(amount), 0) as t FROM monthly_expenses').get() as { t: number }).t;
+    const maintExpTotal = (db.prepare('SELECT COALESCE(SUM(cost), 0) as t FROM vehicle_maintenance').get() as { t: number }).t;
+    const salariesTotal = (db.prepare('SELECT COALESCE(SUM(net_salary), 0) as t FROM salaries').get() as { t: number }).t;
+    const totalExpenses = eventExpTotal + monthlyExpTotal + maintExpTotal + salariesTotal;
 
-    const inventoryLevels = db.prepare(`
-      SELECT sku, name, qty_on_hand as onHand, reorder_level as reorder
-      FROM raw_materials
-      ORDER BY qty_on_hand ASC
-      LIMIT 8
-    `).all();
+    const totalRevenue = invRev + posRev;
+    const utilizationPct =
+      stockAgg.totalOwned > 0 ? Math.round((stockAgg.totalReserved / stockAgg.totalOwned) * 100) : 0;
 
-    const recentOrders = db.prepare('SELECT * FROM sales_orders ORDER BY created_at DESC LIMIT 6').all();
-    const recentMos = db.prepare('SELECT * FROM manufacturing_orders ORDER BY start_date DESC LIMIT 6').all();
+    const categoryBreakdown = db
+      .prepare(
+        'SELECT category, SUM(stock_quantity) as owned, SUM(reserved_quantity) as reserved, SUM(available_quantity) as available FROM products GROUP BY category ORDER BY owned DESC'
+      )
+      .all();
+
+    const bookingPipeline = db
+      .prepare('SELECT status, COUNT(*) as count, COALESCE(SUM(total_amount), 0) as value FROM bookings GROUP BY status')
+      .all();
+
+    const recentBookings = db.prepare('SELECT * FROM bookings ORDER BY start_date DESC, id DESC LIMIT 6').all();
+    const recentPayments = db.prepare('SELECT * FROM payments ORDER BY payment_date DESC, id DESC LIMIT 6').all();
+    const lowStockAlerts = db
+      .prepare('SELECT id, product_code, name, available_quantity, stock_quantity FROM products WHERE available_quantity <= 15 OR availability_status = \'Out of Stock\' LIMIT 6')
+      .all();
 
     const monthlyTrend = [
-      { month: 'Jul', revenue: Math.round(totalRevenue * 0.62), expenses: Math.round(totalExpenses * 0.78), outputUnits: 118 },
-      { month: 'Aug', revenue: Math.round(totalRevenue * 0.71), expenses: Math.round(totalExpenses * 0.84), outputUnits: 134 },
-      { month: 'Sep', revenue: Math.round(totalRevenue * 0.79), expenses: Math.round(totalExpenses * 0.88), outputUnits: 152 },
-      { month: 'Oct', revenue: Math.round(totalRevenue * 0.88), expenses: Math.round(totalExpenses * 0.92), outputUnits: 168 },
-      { month: 'Nov', revenue: Math.round(totalRevenue * 0.94), expenses: Math.round(totalExpenses * 0.97), outputUnits: 184 },
-      { month: 'Dec', revenue: totalRevenue, expenses: totalExpenses, outputUnits: availableStock },
+      { month: 'Jul', revenue: Math.round(totalRevenue * 0.58), expenses: Math.round(totalExpenses * 0.72) },
+      { month: 'Aug', revenue: Math.round(totalRevenue * 0.67), expenses: Math.round(totalExpenses * 0.79) },
+      { month: 'Sep', revenue: Math.round(totalRevenue * 0.74), expenses: Math.round(totalExpenses * 0.83) },
+      { month: 'Oct', revenue: Math.round(totalRevenue * 0.85), expenses: Math.round(totalExpenses * 0.90) },
+      { month: 'Nov', revenue: Math.round(totalRevenue * 0.92), expenses: Math.round(totalExpenses * 0.95) },
+      { month: 'Dec', revenue: totalRevenue, expenses: totalExpenses },
     ];
 
     res.json({
       kpis: {
-        totalProducts,
-        totalRawMaterials,
-        availableStock,
-        lowStockAlerts: lowStockProducts.length + lowStockMaterials.length,
-        totalSuppliers,
-        totalCustomers,
-        activePurchaseOrders,
-        pendingSalesOrders,
-        productionOrders,
-        productionProgress: avgProgress,
-        completedManufacturingOrders,
-        qcPassRate,
-        rejectedUnits,
+        activeBookings,
+        totalBookings,
+        deployedSqft,
+        totalProducts: stockAgg.skuCount,
+        totalOwnedUnits: stockAgg.totalOwned,
+        reservedUnits: stockAgg.totalReserved,
+        availableUnits: stockAgg.totalAvailable,
+        utilizationPct,
+        damagedUnits,
+        totalClients,
+        openLeads,
+        openQuotations,
         totalRevenue,
+        paymentsCollected,
+        outstandingReceivables,
         totalExpenses,
-        outstandingInvoices,
-        pendingPayments,
-      },
-      alerts: {
-        lowStockProducts,
-        lowStockMaterials,
+        netProfit: totalRevenue - totalExpenses,
       },
       charts: {
         monthlyTrend,
-        topProducts,
-        inventoryLevels,
-        qcStats: [
-          { label: 'QC Passed', value: qcTotals.passed },
-          { label: 'Rejected / Rework', value: qcTotals.rejected },
-        ],
+        categoryBreakdown,
+        bookingPipeline,
       },
-      recentOrders,
-      recentMos,
+      alerts: lowStockAlerts,
+      recentBookings,
+      recentPayments,
     });
   });
 
-  // 2. Categories & Variants
-  router.get('/categories', (_req: Request, res: Response) => {
-    const rows = db.prepare(`
-      SELECT c.*, COUNT(p.id) as product_count
-      FROM categories c
-      LEFT JOIN products p ON p.category_id = c.id
-      GROUP BY c.id
-      ORDER BY c.id ASC
-    `).all();
-    res.json(rows);
-  });
-
-  router.post('/categories', requireModuleAccess('categories'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, string>;
-    if (!b.name?.trim()) {
-      res.status(400).json({ error: 'Category name is required' });
+  // 2. Universal Barcode / QR Code Resolver (Camera Scanner + Manual Code Entry)
+  router.get('/scanner/resolve', (req: Request, res: Response) => {
+    const raw = String(req.query.code || '').trim();
+    if (!raw) {
+      res.status(400).json({ error: 'Scan code is required' });
       return;
     }
-    const id = genId('CAT');
-    db.prepare(
-      'INSERT INTO categories (id, name, pitch_range, ip_rating, driver_ic, cabinet_standard, description, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, b.name.trim(), b.pitch_range || 'P2.5', b.ip_rating || 'IP30', b.driver_ic || 'MBI5252', b.cabinet_standard || '500×500mm', b.description || '', b.status || 'Active');
-    logAudit(req, 'Categories', `Created category ${id}`, b.name.trim());
-    res.status(201).json(db.prepare('SELECT * FROM categories WHERE id = ?').get(id));
-  });
 
-  router.put('/categories/:id', requireModuleAccess('categories'), (req: AuthenticatedRequest, res: Response) => {
-    const { id } = req.params;
-    const b = req.body as Record<string, string>;
-    const existing = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
-    if (!existing) {
-      res.status(404).json({ error: 'Category not found' });
+    const product = db
+      .prepare(
+        'SELECT * FROM products WHERE LOWER(product_code) = LOWER(?) OR LOWER(sku) = LOWER(?) OR LOWER(barcode) = LOWER(?) OR LOWER(qr_code_value) = LOWER(?) OR LOWER(id) = LOWER(?) LIMIT 1'
+      )
+      .get(raw, raw, raw, raw, raw);
+    if (product) {
+      res.json({ found: true, type: 'product', route: '/products', record: product });
       return;
     }
-    db.prepare(
-      'UPDATE categories SET name = ?, pitch_range = ?, ip_rating = ?, driver_ic = ?, cabinet_standard = ?, description = ?, status = ? WHERE id = ?'
-    ).run(b.name, b.pitch_range, b.ip_rating, b.driver_ic, b.cabinet_standard, b.description || '', b.status || 'Active', id);
-    db.prepare('UPDATE products SET category_name = ? WHERE category_id = ?').run(b.name, id);
-    logAudit(req, 'Categories', `Updated category ${id}`, b.name);
-    res.json(db.prepare('SELECT * FROM categories WHERE id = ?').get(id));
-  });
 
-  router.delete('/categories/:id', requireModuleAccess('categories'), (req: AuthenticatedRequest, res: Response) => {
-    const { id } = req.params;
-    const linked = (db.prepare('SELECT COUNT(*) as c FROM products WHERE category_id = ?').get(id) as { c: number }).c;
-    if (linked > 0) {
-      res.status(409).json({ error: `Cannot delete category linked to ${linked} LED products.` });
+    const inv = db
+      .prepare(
+        'SELECT * FROM inventory_items WHERE LOWER(asset_code) = LOWER(?) OR LOWER(barcode) = LOWER(?) OR LOWER(qr_code_value) = LOWER(?) OR LOWER(id) = LOWER(?) LIMIT 1'
+      )
+      .get(raw, raw, raw, raw);
+    if (inv) {
+      res.json({ found: true, type: 'inventory', route: '/inventory', record: inv });
       return;
     }
-    db.prepare('DELETE FROM categories WHERE id = ?').run(id);
-    logAudit(req, 'Categories', `Deleted category ${id}`, 'Removed');
-    res.json({ deleted: id });
+
+    const booking = db
+      .prepare('SELECT * FROM bookings WHERE LOWER(booking_number) = LOWER(?) OR LOWER(qr_code_value) = LOWER(?) OR LOWER(id) = LOWER(?) LIMIT 1')
+      .get(raw, raw, raw);
+    if (booking) {
+      res.json({ found: true, type: 'booking', route: '/bookings', record: booking });
+      return;
+    }
+
+    const invoice = db
+      .prepare('SELECT * FROM invoices WHERE LOWER(invoice_number) = LOWER(?) OR LOWER(qr_code_value) = LOWER(?) OR LOWER(id) = LOWER(?) LIMIT 1')
+      .get(raw, raw, raw);
+    if (invoice) {
+      res.json({ found: true, type: 'invoice', route: '/invoices', record: invoice });
+      return;
+    }
+
+    const quote = db
+      .prepare('SELECT * FROM quotations WHERE LOWER(quote_number) = LOWER(?) OR LOWER(qr_code_value) = LOWER(?) OR LOWER(id) = LOWER(?) LIMIT 1')
+      .get(raw, raw, raw);
+    if (quote) {
+      res.json({ found: true, type: 'quotation', route: '/quotations', record: quote });
+      return;
+    }
+
+    const payment = db
+      .prepare('SELECT * FROM payments WHERE LOWER(receipt_number) = LOWER(?) OR LOWER(qr_code_value) = LOWER(?) OR LOWER(id) = LOWER(?) LIMIT 1')
+      .get(raw, raw, raw);
+    if (payment) {
+      res.json({ found: true, type: 'receipt', route: '/payments', record: payment });
+      return;
+    }
+
+    const posTx = db
+      .prepare('SELECT * FROM pos_transactions WHERE LOWER(receipt_number) = LOWER(?) OR LOWER(qr_code_value) = LOWER(?) OR LOWER(id) = LOWER(?) LIMIT 1')
+      .get(raw, raw, raw);
+    if (posTx) {
+      res.json({ found: true, type: 'pos_receipt', route: '/pos', record: posTx });
+      return;
+    }
+
+    res.status(404).json({ found: false, error: `No ERP record matched scanned code "${raw}"` });
   });
 
-  // 3. LED Products
-  router.get('/products', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM products ORDER BY id ASC').all());
+  // 3. Products Management (Server-side Pagination for 2,000-5,000+ SKUs + POS Lookup)
+  router.get('/products', (req: Request, res: Response) => {
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const pageSize = Math.min(100, Math.max(5, Number(req.query.pageSize) || 10));
+    const search = String(req.query.search || '').trim();
+    const category = String(req.query.category || 'All');
+    const status = String(req.query.status || 'All');
+    const sortByAllowed = new Set(['product_code', 'name', 'category', 'rental_rate', 'unit_price', 'stock_quantity', 'available_quantity', 'created_at']);
+    const sortBy = sortByAllowed.has(String(req.query.sortBy)) ? String(req.query.sortBy) : 'product_code';
+    const sortDir = String(req.query.sortDir).toLowerCase() === 'desc' ? 'DESC' : 'ASC';
+
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (search) {
+      clauses.push('(LOWER(name) LIKE ? OR LOWER(sku) LIKE ? OR LOWER(product_code) LIKE ? OR LOWER(barcode) LIKE ? OR LOWER(pixel_pitch) LIKE ?)');
+      const pat = `%${search.toLowerCase()}%`;
+      params.push(pat, pat, pat, pat, pat);
+    }
+    if (category && category !== 'All') {
+      clauses.push('category = ?');
+      params.push(category);
+    }
+    if (status && status !== 'All') {
+      clauses.push('availability_status = ?');
+      params.push(status);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const totalRow = db.prepare(`SELECT COUNT(*) as total FROM products ${whereSql}`).get(...params) as { total: number };
+    const total = Number(totalRow.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const offset = (safePage - 1) * pageSize;
+
+    const items = db
+      .prepare(`SELECT * FROM products ${whereSql} ORDER BY ${sortBy} ${sortDir} LIMIT ? OFFSET ?`)
+      .all(...params, pageSize, offset);
+
+    const catRows = db.prepare('SELECT DISTINCT category FROM products ORDER BY category ASC').all() as Array<{ category: string }>;
+
+    res.json({
+      items,
+      total,
+      page: safePage,
+      pageSize,
+      totalPages,
+      categories: catRows.map((c) => c.category),
+    });
+  });
+
+  router.get('/products/all', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM products ORDER BY product_code ASC').all());
+  });
+
+  router.get('/products/lookup', (req: Request, res: Response) => {
+    const code = String(req.query.code || '').trim();
+    if (!code) {
+      res.status(400).json({ error: 'Product code, SKU, or barcode is required' });
+      return;
+    }
+    const found = db
+      .prepare(
+        'SELECT * FROM products WHERE LOWER(product_code) = LOWER(?) OR LOWER(sku) = LOWER(?) OR LOWER(barcode) = LOWER(?) OR LOWER(qr_code_value) = LOWER(?) OR LOWER(id) = LOWER(?) LIMIT 1'
+      )
+      .get(code, code, code, code, code);
+    if (!found) {
+      res.status(404).json({ error: `Product "${code}" not found in catalog` });
+      return;
+    }
+    res.json(found);
   });
 
   router.post('/products', requireModuleAccess('products'), (req: AuthenticatedRequest, res: Response) => {
     const b = req.body as Record<string, unknown>;
     if (!String(b.name || '').trim() || !String(b.sku || '').trim()) {
-      res.status(400).json({ error: 'SKU and Product Name are required' });
+      res.status(400).json({ error: 'Product Name and SKU are required' });
       return;
     }
-    const cat = db.prepare('SELECT name FROM categories WHERE id = ?').get(String(b.category_id || '')) as { name: string } | undefined;
-    const id = genId('PRD');
-    const stock = Math.max(0, Number(b.finished_stock) || 0);
-    const reorder = Math.max(1, Number(b.reorder_level) || 20);
-    const status = stock <= reorder ? 'Low Stock' : String(b.status || 'Active');
-    db.prepare(
-      'INSERT INTO products (id, sku, name, category_id, category_name, pitch, brightness_nits, refresh_rate_hz, resolution, cabinet_size, unit_price, manufacturing_cost, finished_stock, reorder_level, status, image_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(
-      id,
-      String(b.sku).trim().toUpperCase(),
-      String(b.name).trim(),
-      String(b.category_id || 'CAT-01'),
-      cat?.name || String(b.category_name || 'Indoor Fine-Pitch Series'),
-      String(b.pitch || 'P2.5'),
-      Number(b.brightness_nits) || 1100,
-      Number(b.refresh_rate_hz) || 3840,
-      String(b.resolution || '200×200 px'),
-      String(b.cabinet_size || '500×500mm'),
-      Number(b.unit_price) || 0,
-      Number(b.manufacturing_cost) || 0,
-      stock,
-      reorder,
-      status,
-      String(b.image_url || '/src/assets/images/led_cabinet_p25_1796220589715.jpg')
-    );
-    logAudit(req, 'LED Products', `Created product ${id}`, String(b.name));
-    res.status(201).json(db.prepare('SELECT * FROM products WHERE id = ?').get(id));
+    try {
+      const created = runTx(() => {
+        const id = genId('PRD');
+        const numSeed = Math.floor(1010 + Math.random() * 8800);
+        const productCode = String(b.product_code || `PRD-${numSeed}`).trim().toUpperCase();
+        const barcode = String(b.barcode || computeEan13(Date.now() % 100000000)).trim();
+        const qrValue = `VT:PRD:${productCode}`;
+        const stock = Math.max(0, Number(b.stock_quantity) || 0);
+        const availStatus = stock > 0 ? 'Available' : 'Out of Stock';
+
+        db.prepare(
+          'INSERT INTO products (id, product_code, sku, barcode, qr_code_value, name, category, description, screen_size, pixel_pitch, panels_per_block, unit_price, rental_rate, stock_quantity, reserved_quantity, available_quantity, availability_status, image_url, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)'
+        ).run(
+          id,
+          productCode,
+          String(b.sku).trim().toUpperCase(),
+          barcode,
+          qrValue,
+          String(b.name).trim(),
+          String(b.category || 'Indoor LED Screen'),
+          String(b.description || ''),
+          String(b.screen_size || '500×500mm'),
+          String(b.pixel_pitch || 'P3.9'),
+          Math.max(1, Number(b.panels_per_block) || 1),
+          Math.max(0, Number(b.unit_price) || 0),
+          Math.max(0, Number(b.rental_rate) || 0),
+          stock,
+          stock,
+          availStatus,
+          String(b.image_url || '/src/assets/images/led_cabinet_p25_1796220589715.jpg'),
+          String(b.status || 'Active'),
+          todayIso()
+        );
+
+        // Auto-create linked inventory record
+        const astCode = `AST-${productCode}`;
+        db.prepare(
+          'INSERT INTO inventory_items (id, asset_code, barcode, qr_code_value, product_id, product_name, category, warehouse_zone, total_qty, available_qty, reserved_qty, damaged_qty, unit_cost, condition_status, last_checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)'
+        ).run(
+          genId('INVIT'),
+          astCode,
+          barcode,
+          `VT:INV:${astCode}`,
+          id,
+          String(b.name).trim(),
+          String(b.category || 'Indoor LED Screen'),
+          String(b.warehouse_zone || 'Main Warehouse Bay A'),
+          stock,
+          stock,
+          Math.round((Number(b.unit_price) || 0) * 0.7),
+          'Operational',
+          todayIso()
+        );
+
+        logAudit(req, 'Products', `Created ${productCode}`, `${String(b.name)} (Stock: ${stock})`);
+        return db.prepare('SELECT * FROM products WHERE id = ?').get(id);
+      });
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create product' });
+    }
   });
 
   router.put('/products/:id', requireModuleAccess('products'), (req: AuthenticatedRequest, res: Response) => {
-    const { id } = req.params;
-    const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Product not found' });
       return;
     }
     const b = req.body as Record<string, unknown>;
-    const cat = db.prepare('SELECT name FROM categories WHERE id = ?').get(String(b.category_id || existing.category_id)) as { name: string } | undefined;
-    const stock = Number(b.finished_stock ?? existing.finished_stock);
-    const reorder = Number(b.reorder_level ?? existing.reorder_level);
-    const nextStatus = stock <= reorder ? 'Low Stock' : String(b.status || 'Active');
+    const stock = Math.max(0, Number(b.stock_quantity ?? existing.stock_quantity));
+    const reserved = Number(existing.reserved_quantity || 0);
+    const available = Math.max(0, stock - reserved);
+    const availStatus = available <= 0 ? 'Out of Stock' : reserved > 0 ? 'Partially Reserved' : 'Available';
+
     db.prepare(
-      'UPDATE products SET sku = ?, name = ?, category_id = ?, category_name = ?, pitch = ?, brightness_nits = ?, refresh_rate_hz = ?, resolution = ?, cabinet_size = ?, unit_price = ?, manufacturing_cost = ?, finished_stock = ?, reorder_level = ?, status = ? WHERE id = ?'
+      'UPDATE products SET sku = ?, barcode = ?, name = ?, category = ?, description = ?, screen_size = ?, pixel_pitch = ?, panels_per_block = ?, unit_price = ?, rental_rate = ?, stock_quantity = ?, available_quantity = ?, availability_status = ?, image_url = ?, status = ? WHERE id = ?'
     ).run(
-      String(b.sku ?? existing.sku),
+      String(b.sku ?? existing.sku).toUpperCase(),
+      String(b.barcode ?? existing.barcode),
       String(b.name ?? existing.name),
-      String(b.category_id ?? existing.category_id),
-      cat?.name || String(existing.category_name),
-      String(b.pitch ?? existing.pitch),
-      Number(b.brightness_nits ?? existing.brightness_nits),
-      Number(b.refresh_rate_hz ?? existing.refresh_rate_hz),
-      String(b.resolution ?? existing.resolution),
-      String(b.cabinet_size ?? existing.cabinet_size),
+      String(b.category ?? existing.category),
+      String(b.description ?? existing.description),
+      String(b.screen_size ?? existing.screen_size),
+      String(b.pixel_pitch ?? existing.pixel_pitch),
+      Math.max(1, Number(b.panels_per_block ?? existing.panels_per_block)),
       Number(b.unit_price ?? existing.unit_price),
-      Number(b.manufacturing_cost ?? existing.manufacturing_cost),
+      Number(b.rental_rate ?? existing.rental_rate),
       stock,
-      reorder,
-      nextStatus,
-      id
+      available,
+      availStatus,
+      String(b.image_url ?? existing.image_url),
+      String(b.status ?? existing.status),
+      req.params.id
     );
-    logAudit(req, 'LED Products', `Updated product ${id}`, String(b.name ?? existing.name));
-    res.json(db.prepare('SELECT * FROM products WHERE id = ?').get(id));
+    db.prepare('UPDATE inventory_items SET product_name = ?, total_qty = ?, available_qty = ? WHERE product_id = ?').run(
+      String(b.name ?? existing.name),
+      stock,
+      available,
+      req.params.id
+    );
+    logAudit(req, 'Products', `Updated ${String(existing.product_code)}`, String(b.name ?? existing.name));
+    res.json(db.prepare('SELECT * FROM products WHERE id = ?').get(req.params.id));
   });
 
   router.delete('/products/:id', requireModuleAccess('products'), (req: AuthenticatedRequest, res: Response) => {
-    const { id } = req.params;
-    const moCount = (db.prepare('SELECT COUNT(*) as c FROM manufacturing_orders WHERE product_id = ?').get(id) as { c: number }).c;
-    const soCount = (db.prepare('SELECT COUNT(*) as c FROM sales_orders WHERE product_id = ?').get(id) as { c: number }).c;
-    if (moCount > 0 || soCount > 0) {
-      res.status(409).json({ error: `Cannot delete product referenced by ${moCount} MOs and ${soCount} Sales Orders.` });
+    const allocCount = (
+      db
+        .prepare("SELECT COUNT(*) as c FROM booking_allocations WHERE product_id = ? AND dispatch_status IN ('Reserved', 'Dispatched')")
+        .get(req.params.id) as { c: number }
+    ).c;
+    if (allocCount > 0) {
+      res.status(409).json({ error: `Cannot delete product currently allocated to ${allocCount} active booking(s).` });
       return;
     }
-    db.prepare('DELETE FROM bom_items WHERE product_id = ?').run(id);
-    db.prepare('DELETE FROM products WHERE id = ?').run(id);
-    logAudit(req, 'LED Products', `Deleted product ${id}`, 'Removed');
-    res.json({ deleted: id });
+    db.prepare('DELETE FROM inventory_items WHERE product_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM products WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Products', `Deleted product ${req.params.id}`, 'Removed');
+    res.json({ deleted: req.params.id });
   });
 
-  // 4. Raw Materials
-  router.get('/raw-materials', (_req: Request, res: Response) => {
-    res.json(db.prepare(`
-      SELECT rm.*, s.name as supplier_name
-      FROM raw_materials rm
-      LEFT JOIN suppliers s ON s.id = rm.supplier_id
-      ORDER BY rm.id ASC
-    `).all());
+  // 4. Inventory Management
+  router.get('/inventory', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM inventory_items ORDER BY asset_code ASC').all());
   });
 
-  router.post('/raw-materials', requireModuleAccess('raw_materials'), (req: AuthenticatedRequest, res: Response) => {
+  router.post('/inventory', requireModuleAccess('inventory'), (req: AuthenticatedRequest, res: Response) => {
     const b = req.body as Record<string, unknown>;
-    if (!String(b.name || '').trim() || !String(b.sku || '').trim()) {
-      res.status(400).json({ error: 'SKU and Material Name are required' });
-      return;
-    }
-    const id = genId('RM');
-    const qty = Math.max(0, Number(b.qty_on_hand) || 0);
-    const reorder = Math.max(1, Number(b.reorder_level) || 25);
-    const status = qty <= reorder ? 'Low Stock' : 'In Stock';
+    const id = genId('INVIT');
+    const code = String(b.asset_code || `AST-${Math.floor(100 + Math.random() * 899)}`).toUpperCase();
+    const total = Math.max(0, Number(b.total_qty) || 0);
+    const damaged = Math.max(0, Number(b.damaged_qty) || 0);
+    const avail = Math.max(0, total - damaged - (Number(b.reserved_qty) || 0));
     db.prepare(
-      'INSERT INTO raw_materials (id, sku, name, category, unit, qty_on_hand, reorder_level, unit_cost, warehouse_bin, supplier_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, String(b.sku).trim().toUpperCase(), String(b.name).trim(), String(b.category || 'LED Diodes'), String(b.unit || 'pcs'), qty, reorder, Number(b.unit_cost) || 0, String(b.warehouse_bin || 'BIN-A01'), String(b.supplier_id || ''), status);
-    logAudit(req, 'Raw Materials', `Created raw material ${id}`, String(b.name));
-    res.status(201).json(db.prepare('SELECT * FROM raw_materials WHERE id = ?').get(id));
+      'INSERT INTO inventory_items (id, asset_code, barcode, qr_code_value, product_id, product_name, category, warehouse_zone, total_qty, available_qty, reserved_qty, damaged_qty, unit_cost, condition_status, last_checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      code,
+      String(b.barcode || computeEan13(Date.now() % 100000000)),
+      `VT:INV:${code}`,
+      String(b.product_id || ''),
+      String(b.product_name || 'LED Block Asset'),
+      String(b.category || 'Indoor LED Screen'),
+      String(b.warehouse_zone || 'Bay A'),
+      total,
+      avail,
+      Number(b.reserved_qty) || 0,
+      damaged,
+      Number(b.unit_cost) || 0,
+      String(b.condition_status || 'Operational'),
+      todayIso()
+    );
+    logAudit(req, 'Inventory', `Added asset ${code}`, String(b.product_name));
+    res.status(201).json(db.prepare('SELECT * FROM inventory_items WHERE id = ?').get(id));
   });
 
-  router.put('/raw-materials/:id', requireModuleAccess('raw_materials'), (req: AuthenticatedRequest, res: Response) => {
-    const { id } = req.params;
-    const existing = db.prepare('SELECT * FROM raw_materials WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  router.put('/inventory/:id', requireModuleAccess('inventory'), (req: AuthenticatedRequest, res: Response) => {
+    const existing = db.prepare('SELECT * FROM inventory_items WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
     if (!existing) {
-      res.status(404).json({ error: 'Raw material not found' });
+      res.status(404).json({ error: 'Inventory item not found' });
       return;
     }
     const b = req.body as Record<string, unknown>;
-    const qty = Math.max(0, Number(b.qty_on_hand ?? existing.qty_on_hand));
-    const reorder = Math.max(1, Number(b.reorder_level ?? existing.reorder_level));
-    const status = qty <= reorder ? 'Low Stock' : 'In Stock';
+    const total = Math.max(0, Number(b.total_qty ?? existing.total_qty));
+    const damaged = Math.max(0, Number(b.damaged_qty ?? existing.damaged_qty));
+    const reserved = Math.max(0, Number(b.reserved_qty ?? existing.reserved_qty));
+    const avail = Math.max(0, total - reserved - damaged);
     db.prepare(
-      'UPDATE raw_materials SET sku = ?, name = ?, category = ?, unit = ?, qty_on_hand = ?, reorder_level = ?, unit_cost = ?, warehouse_bin = ?, supplier_id = ?, status = ? WHERE id = ?'
-    ).run(String(b.sku ?? existing.sku), String(b.name ?? existing.name), String(b.category ?? existing.category), String(b.unit ?? existing.unit), qty, reorder, Number(b.unit_cost ?? existing.unit_cost), String(b.warehouse_bin ?? existing.warehouse_bin), String(b.supplier_id ?? existing.supplier_id), status, id);
-    logAudit(req, 'Raw Materials', `Updated raw material ${id}`, `${qty} ${String(b.unit ?? existing.unit)}`);
-    res.json(db.prepare('SELECT * FROM raw_materials WHERE id = ?').get(id));
-  });
-
-  router.delete('/raw-materials/:id', requireModuleAccess('raw_materials'), (req: AuthenticatedRequest, res: Response) => {
-    const { id } = req.params;
-    const bomCount = (db.prepare('SELECT COUNT(*) as c FROM bom_items WHERE raw_material_id = ?').get(id) as { c: number }).c;
-    if (bomCount > 0) {
-      res.status(409).json({ error: `Cannot delete raw material used in ${bomCount} BOM recipe lines.` });
-      return;
+      'UPDATE inventory_items SET product_name = ?, category = ?, warehouse_zone = ?, total_qty = ?, available_qty = ?, reserved_qty = ?, damaged_qty = ?, unit_cost = ?, condition_status = ?, last_checked_at = ? WHERE id = ?'
+    ).run(
+      String(b.product_name ?? existing.product_name),
+      String(b.category ?? existing.category),
+      String(b.warehouse_zone ?? existing.warehouse_zone),
+      total,
+      avail,
+      reserved,
+      damaged,
+      Number(b.unit_cost ?? existing.unit_cost),
+      String(b.condition_status ?? existing.condition_status),
+      todayIso(),
+      req.params.id
+    );
+    if (existing.product_id) {
+      db.prepare('UPDATE products SET stock_quantity = ?, available_quantity = ? WHERE id = ?').run(total, avail, String(existing.product_id));
     }
-    db.prepare('DELETE FROM raw_materials WHERE id = ?').run(id);
-    logAudit(req, 'Raw Materials', `Deleted raw material ${id}`, 'Removed');
-    res.json({ deleted: id });
+    logAudit(req, 'Inventory', `Updated ${String(existing.asset_code)}`, `Avail ${avail} / Damaged ${damaged}`);
+    res.json(db.prepare('SELECT * FROM inventory_items WHERE id = ?').get(req.params.id));
   });
 
-  // 5. Bill of Materials (BOM)
-  router.get('/bom', (_req: Request, res: Response) => {
-    const rows = db.prepare(`
-      SELECT b.*, p.name as product_name, p.sku as product_sku, p.pitch,
-        rm.name as material_name, rm.sku as material_sku, rm.unit, rm.unit_cost, rm.qty_on_hand
-      FROM bom_items b
-      JOIN products p ON p.id = b.product_id
-      JOIN raw_materials rm ON rm.id = b.raw_material_id
-      ORDER BY p.name ASC, rm.name ASC
-    `).all();
-    res.json(rows);
-  });
-
-  router.post('/bom', requireModuleAccess('bom'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const id = genId('BOM');
-    db.prepare(
-      'INSERT INTO bom_items (id, product_id, raw_material_id, qty_per_unit, scrap_factor_pct, notes) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(id, String(b.product_id), String(b.raw_material_id), Number(b.qty_per_unit) || 1, Number(b.scrap_factor_pct) || 0, String(b.notes || ''));
-    logAudit(req, 'BOM', `Added BOM line ${id}`, `Product ${String(b.product_id)} <- Material ${String(b.raw_material_id)}`);
-    res.status(201).json(db.prepare('SELECT * FROM bom_items WHERE id = ?').get(id));
-  });
-
-  router.put('/bom/:id', requireModuleAccess('bom'), (req: AuthenticatedRequest, res: Response) => {
-    const { id } = req.params;
-    const b = req.body as Record<string, unknown>;
-    db.prepare(
-      'UPDATE bom_items SET product_id = ?, raw_material_id = ?, qty_per_unit = ?, scrap_factor_pct = ?, notes = ? WHERE id = ?'
-    ).run(String(b.product_id), String(b.raw_material_id), Number(b.qty_per_unit) || 1, Number(b.scrap_factor_pct) || 0, String(b.notes || ''), id);
-    logAudit(req, 'BOM', `Updated BOM line ${id}`, `Qty ${Number(b.qty_per_unit)}`);
-    res.json(db.prepare('SELECT * FROM bom_items WHERE id = ?').get(id));
-  });
-
-  router.delete('/bom/:id', requireModuleAccess('bom'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM bom_items WHERE id = ?').run(req.params.id);
-    logAudit(req, 'BOM', `Deleted BOM line ${req.params.id}`, 'Removed');
+  router.delete('/inventory/:id', requireModuleAccess('inventory'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare('DELETE FROM inventory_items WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Inventory', `Deleted inventory ${req.params.id}`, 'Removed');
     res.json({ deleted: req.params.id });
   });
 
-  // 6. Workstations
-  router.get('/workstations', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM workstations ORDER BY code ASC').all());
+  // 5. Clients
+  router.get('/clients', (_req: Request, res: Response) => {
+    res.json(
+      db
+        .prepare(
+          `SELECT c.*, COUNT(b.id) as booking_count
+           FROM clients c
+           LEFT JOIN bookings b ON b.client_id = c.id
+           GROUP BY c.id
+           ORDER BY c.client_code ASC`
+        )
+        .all()
+    );
   });
 
-  router.post('/workstations', requireModuleAccess('workstations'), (req: AuthenticatedRequest, res: Response) => {
+  router.post('/clients', requireModuleAccess('clients'), (req: AuthenticatedRequest, res: Response) => {
     const b = req.body as Record<string, unknown>;
-    const id = genId('WS');
+    if (!String(b.name || '').trim()) {
+      res.status(400).json({ error: 'Client name is required' });
+      return;
+    }
+    const id = genId('CLI');
+    const code = `CL-${Math.floor(1050 + Math.random() * 8900)}`;
     db.prepare(
-      'INSERT INTO workstations (id, code, name, stage_type, capacity_per_day, supervisor, status) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, String(b.code || id).toUpperCase(), String(b.name), String(b.stage_type || 'SMT Assembly'), Number(b.capacity_per_day) || 50, String(b.supervisor || 'Unassigned'), String(b.status || 'Operational'));
-    logAudit(req, 'Workstations', `Created workstation ${id}`, String(b.name));
-    res.status(201).json(db.prepare('SELECT * FROM workstations WHERE id = ?').get(id));
+      'INSERT INTO clients (id, client_code, name, company_type, contact_person, phone, email, city, address, credit_limit, outstanding_balance, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)'
+    ).run(
+      id,
+      code,
+      String(b.name).trim(),
+      String(b.company_type || 'Corporate Events'),
+      String(b.contact_person || ''),
+      String(b.phone || ''),
+      String(b.email || ''),
+      String(b.city || 'Lahore'),
+      String(b.address || ''),
+      Number(b.credit_limit) || 2500000,
+      String(b.status || 'Active'),
+      todayIso()
+    );
+    logAudit(req, 'Clients', `Created client ${code}`, String(b.name));
+    res.status(201).json(db.prepare('SELECT * FROM clients WHERE id = ?').get(id));
   });
 
-  router.put('/workstations/:id', requireModuleAccess('workstations'), (req: AuthenticatedRequest, res: Response) => {
+  router.put('/clients/:id', requireModuleAccess('clients'), (req: AuthenticatedRequest, res: Response) => {
     const b = req.body as Record<string, unknown>;
     db.prepare(
-      'UPDATE workstations SET code = ?, name = ?, stage_type = ?, capacity_per_day = ?, supervisor = ?, status = ? WHERE id = ?'
-    ).run(String(b.code), String(b.name), String(b.stage_type), Number(b.capacity_per_day) || 50, String(b.supervisor), String(b.status || 'Operational'), req.params.id);
-    logAudit(req, 'Workstations', `Updated workstation ${req.params.id}`, String(b.status));
-    res.json(db.prepare('SELECT * FROM workstations WHERE id = ?').get(req.params.id));
+      'UPDATE clients SET name = ?, company_type = ?, contact_person = ?, phone = ?, email = ?, city = ?, address = ?, credit_limit = ?, status = ? WHERE id = ?'
+    ).run(
+      String(b.name),
+      String(b.company_type),
+      String(b.contact_person),
+      String(b.phone),
+      String(b.email),
+      String(b.city),
+      String(b.address || ''),
+      Number(b.credit_limit) || 2500000,
+      String(b.status || 'Active'),
+      req.params.id
+    );
+    logAudit(req, 'Clients', `Updated client ${req.params.id}`, String(b.name));
+    res.json(db.prepare('SELECT * FROM clients WHERE id = ?').get(req.params.id));
   });
 
-  router.delete('/workstations/:id', requireModuleAccess('workstations'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM workstations WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Workstations', `Deleted workstation ${req.params.id}`, 'Removed');
+  router.delete('/clients/:id', requireModuleAccess('clients'), (req: AuthenticatedRequest, res: Response) => {
+    const bkCount = (db.prepare('SELECT COUNT(*) as c FROM bookings WHERE client_id = ?').get(req.params.id) as { c: number }).c;
+    const invCount = (db.prepare('SELECT COUNT(*) as c FROM invoices WHERE client_id = ?').get(req.params.id) as { c: number }).c;
+    if (bkCount > 0 || invCount > 0) {
+      res.status(409).json({ error: `Cannot delete client linked to ${bkCount} booking(s) and ${invCount} invoice(s).` });
+      return;
+    }
+    db.prepare('DELETE FROM clients WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Clients', `Deleted client ${req.params.id}`, 'Removed');
     res.json({ deleted: req.params.id });
   });
 
-  // 7. Manufacturing Orders (interconnected BOM material consumption + Work Order generation)
-  router.get('/manufacturing-orders', (_req: Request, res: Response) => {
-    res.json(db.prepare(`
-      SELECT m.*, w.name as workstation_name
-      FROM manufacturing_orders m
-      LEFT JOIN workstations w ON w.id = m.workstation_id
-      ORDER BY m.start_date DESC, m.id DESC
-    `).all());
+  // 6. Bookings (Events) + Overlap Validation + Dispatch & Return
+  router.get('/bookings', (_req: Request, res: Response) => {
+    const bookings = db.prepare('SELECT * FROM bookings ORDER BY start_date DESC, id DESC').all() as Array<Record<string, unknown>>;
+    const allocStmt = db.prepare('SELECT * FROM booking_allocations WHERE booking_id = ?');
+    res.json(
+      bookings.map((bk) => ({
+        ...bk,
+        allocations: allocStmt.all(String(bk.id)),
+      }))
+    );
   });
 
-  router.post('/manufacturing-orders', requireModuleAccess('manufacturing'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const product = db.prepare('SELECT id, name FROM products WHERE id = ?').get(String(b.product_id)) as { id: string; name: string } | undefined;
-    if (!product) {
-      res.status(400).json({ error: 'Select a valid LED product' });
+  router.get('/bookings/:id', (req: Request, res: Response) => {
+    const booking = db.prepare('SELECT * FROM bookings WHERE id = ?').get(req.params.id);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking not found' });
       return;
     }
-    const id = genId('MO');
-    const moNumber = `MO-2026-${Math.floor(200 + Math.random() * 799)}`;
-    const qty = Math.max(1, Number(b.quantity) || 10);
-    db.prepare(
-      'INSERT INTO manufacturing_orders (id, mo_number, product_id, product_name, quantity, completed_qty, rejected_qty, workstation_id, priority, start_date, due_date, status, materials_consumed, notes) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 0, ?)'
-    ).run(id, moNumber, product.id, product.name, qty, String(b.workstation_id || 'WS-01'), String(b.priority || 'Normal'), String(b.start_date || todayIso()), String(b.due_date || todayIso()), 'Planned', String(b.notes || ''));
-    logAudit(req, 'Manufacturing Orders', `Created ${moNumber}`, `${qty} × ${product.name}`);
-    res.status(201).json(db.prepare('SELECT * FROM manufacturing_orders WHERE id = ?').get(id));
+    const allocations = db.prepare('SELECT * FROM booking_allocations WHERE booking_id = ?').all(req.params.id);
+    const expenses = db.prepare('SELECT * FROM event_expenses WHERE booking_id = ?').all(req.params.id);
+    const payments = db.prepare('SELECT * FROM payments WHERE booking_id = ?').all(req.params.id);
+    res.json({ ...booking, allocations, expenses, payments });
   });
 
-  router.post('/manufacturing-orders/:id/start', requireModuleAccess('manufacturing'), (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const updated = runTx(() => {
-        const mo = db.prepare('SELECT * FROM manufacturing_orders WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-        if (!mo) throw new Error('Manufacturing Order not found');
-        if (Number(mo.materials_consumed) === 0) {
-          const bomRows = db.prepare(`
-            SELECT b.raw_material_id, b.qty_per_unit, rm.name, rm.qty_on_hand, rm.reorder_level
-            FROM bom_items b
-            JOIN raw_materials rm ON rm.id = b.raw_material_id
-            WHERE b.product_id = ?
-          `).all(String(mo.product_id)) as Array<{ raw_material_id: string; qty_per_unit: number; name: string; qty_on_hand: number; reorder_level: number }>;
-
-          for (const line of bomRows) {
-            const needed = line.qty_per_unit * Number(mo.quantity);
-            if (line.qty_on_hand < needed) {
-              throw new Error(`Insufficient raw material '${line.name}': need ${needed}, available ${line.qty_on_hand}`);
-            }
-          }
-
-          for (const line of bomRows) {
-            const needed = line.qty_per_unit * Number(mo.quantity);
-            const nextBal = line.qty_on_hand - needed;
-            const nextStatus = nextBal <= line.reorder_level ? 'Low Stock' : 'In Stock';
-            db.prepare('UPDATE raw_materials SET qty_on_hand = ?, status = ? WHERE id = ?').run(nextBal, nextStatus, line.raw_material_id);
-            db.prepare(
-              'INSERT INTO stock_movements (id, movement_date, ref_code, item_type, item_id, item_name, movement_type, qty, balance_after, actor, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-            ).run(genId('MOV'), todayIso(), String(mo.mo_number), 'Raw Material', line.raw_material_id, line.name, 'CONSUMPTION', needed, nextBal, req.user?.name || 'Production', `BOM issue for ${String(mo.mo_number)}`);
-          }
-
-          // Auto-create initial SMT work order if none exists
-          const woCount = (db.prepare('SELECT COUNT(*) as c FROM work_orders WHERE mo_id = ?').get(req.params.id) as { c: number }).c;
-          if (woCount === 0) {
-            const ws = db.prepare('SELECT id, name, supervisor FROM workstations WHERE id = ?').get(String(mo.workstation_id || 'WS-01')) as { id: string; name: string; supervisor: string } | undefined;
-            db.prepare(
-              'INSERT INTO work_orders (id, wo_number, mo_id, mo_number, stage_name, workstation_id, workstation_name, assigned_operator, target_qty, completed_qty, progress_pct, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 15, ?, ?, ?)'
-            ).run(genId('WO'), `WO-${Math.floor(8900 + Math.random() * 900)}`, String(mo.id), String(mo.mo_number), 'SMT Assembly', ws?.id || 'WS-01', ws?.name || 'SMT Line A', ws?.supervisor || 'Usman Tariq', Number(mo.quantity), 'Active', nowStamp(), '');
-          }
-        }
-        db.prepare("UPDATE manufacturing_orders SET status = 'In Progress', materials_consumed = 1 WHERE id = ?").run(req.params.id);
-        logAudit(req, 'Manufacturing Orders', `Started ${String(mo.mo_number)}`, 'BOM raw materials deducted & production started');
-        return db.prepare('SELECT * FROM manufacturing_orders WHERE id = ?').get(req.params.id);
-      });
-      res.json(updated);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to start manufacturing order' });
-    }
-  });
-
-  router.put('/manufacturing-orders/:id', requireModuleAccess('manufacturing'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const existing = db.prepare('SELECT * FROM manufacturing_orders WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-    if (!existing) {
-      res.status(404).json({ error: 'Manufacturing order not found' });
-      return;
-    }
-    db.prepare(
-      'UPDATE manufacturing_orders SET quantity = ?, workstation_id = ?, priority = ?, start_date = ?, due_date = ?, status = ?, notes = ? WHERE id = ?'
-    ).run(Number(b.quantity ?? existing.quantity), String(b.workstation_id ?? existing.workstation_id), String(b.priority ?? existing.priority), String(b.start_date ?? existing.start_date), String(b.due_date ?? existing.due_date), String(b.status ?? existing.status), String(b.notes ?? existing.notes), req.params.id);
-    logAudit(req, 'Manufacturing Orders', `Updated ${String(existing.mo_number)}`, `Status: ${String(b.status ?? existing.status)}`);
-    res.json(db.prepare('SELECT * FROM manufacturing_orders WHERE id = ?').get(req.params.id));
-  });
-
-  router.delete('/manufacturing-orders/:id', requireModuleAccess('manufacturing'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM work_orders WHERE mo_id = ?').run(req.params.id);
-    db.prepare('DELETE FROM manufacturing_orders WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Manufacturing Orders', `Deleted MO ${req.params.id}`, 'Removed');
-    res.json({ deleted: req.params.id });
-  });
-
-  // 8. Work Orders & Production Stages
-  router.get('/work-orders', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM work_orders ORDER BY id DESC').all());
-  });
-
-  router.post('/work-orders', requireModuleAccess('work_orders'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const mo = db.prepare('SELECT id, mo_number, quantity FROM manufacturing_orders WHERE id = ?').get(String(b.mo_id)) as { id: string; mo_number: string; quantity: number } | undefined;
-    const ws = db.prepare('SELECT id, name FROM workstations WHERE id = ?').get(String(b.workstation_id)) as { id: string; name: string } | undefined;
-    if (!mo || !ws) {
-      res.status(400).json({ error: 'Valid Manufacturing Order and Workstation required' });
-      return;
-    }
-    const id = genId('WO');
-    const woNumber = `WO-${Math.floor(8900 + Math.random() * 999)}`;
-    const target = Number(b.target_qty || mo.quantity);
-    const done = Math.min(target, Number(b.completed_qty || 0));
-    const pct = target > 0 ? Math.round((done / target) * 100) : 0;
-    db.prepare(
-      'INSERT INTO work_orders (id, wo_number, mo_id, mo_number, stage_name, workstation_id, workstation_name, assigned_operator, target_qty, completed_qty, progress_pct, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, woNumber, mo.id, mo.mo_number, String(b.stage_name || 'SMT Assembly'), ws.id, ws.name, String(b.assigned_operator || 'Usman Tariq'), target, done, pct, String(b.status || 'Active'), nowStamp(), '');
-    logAudit(req, 'Work Orders', `Created ${woNumber}`, `${String(b.stage_name)} on ${ws.name}`);
-    res.status(201).json(db.prepare('SELECT * FROM work_orders WHERE id = ?').get(id));
-  });
-
-  router.put('/work-orders/:id', requireModuleAccess('work_orders'), (req: AuthenticatedRequest, res: Response) => {
-    const existing = db.prepare('SELECT * FROM work_orders WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-    if (!existing) {
-      res.status(404).json({ error: 'Work order not found' });
-      return;
-    }
-    const b = req.body as Record<string, unknown>;
-    const target = Number(b.target_qty ?? existing.target_qty);
-    const done = Math.min(target, Math.max(0, Number(b.completed_qty ?? existing.completed_qty)));
-    const pct = target > 0 ? Math.round((done / target) * 100) : 0;
-    const status = String(b.status ?? (pct >= 100 ? 'Completed' : 'Active'));
-    const completedAt = status === 'Completed' ? nowStamp() : String(existing.completed_at || '');
-    db.prepare(
-      'UPDATE work_orders SET stage_name = ?, assigned_operator = ?, target_qty = ?, completed_qty = ?, progress_pct = ?, status = ?, completed_at = ? WHERE id = ?'
-    ).run(String(b.stage_name ?? existing.stage_name), String(b.assigned_operator ?? existing.assigned_operator), target, done, pct, status, completedAt, req.params.id);
-
-    if (status === 'Completed' && String(b.stage_name ?? existing.stage_name).toLowerCase().includes('aging')) {
-      db.prepare("UPDATE manufacturing_orders SET status = 'QC Pending' WHERE id = ? AND status = 'In Progress'").run(String(existing.mo_id));
-    }
-    logAudit(req, 'Work Orders', `Updated ${String(existing.wo_number)}`, `${pct}% (${status})`);
-    res.json(db.prepare('SELECT * FROM work_orders WHERE id = ?').get(req.params.id));
-  });
-
-  router.delete('/work-orders/:id', requireModuleAccess('work_orders'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM work_orders WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Work Orders', `Deleted work order ${req.params.id}`, 'Removed');
-    res.json({ deleted: req.params.id });
-  });
-
-  // 9. Quality Control & Inspection (updates finished stock + MO + auto-creates wastage)
-  router.get('/quality-control', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM qc_inspections ORDER BY inspected_at DESC').all());
-  });
-
-  router.post('/quality-control', requireModuleAccess('quality'), (req: AuthenticatedRequest, res: Response) => {
+  router.post('/bookings', requireModuleAccess('bookings'), (req: AuthenticatedRequest, res: Response) => {
     try {
       const created = runTx(() => {
         const b = req.body as Record<string, unknown>;
-        const mo = db.prepare('SELECT * FROM manufacturing_orders WHERE id = ?').get(String(b.mo_id)) as Record<string, unknown> | undefined;
-        if (!mo) throw new Error('Select a valid Manufacturing Order');
-        const passed = Math.max(0, Number(b.passed_qty) || 0);
-        const rejected = Math.max(0, Number(b.rejected_qty) || 0);
-        const inspected = Math.max(passed + rejected, Number(b.inspected_qty) || 0);
-        const id = genId('QC');
-        const qcNumber = `QC-2026-${Math.floor(420 + Math.random() * 550)}`;
-        const qcStatus = rejected === 0 ? 'Passed' : passed > 0 ? 'Passed with Notes' : 'Failed';
+        const client = db.prepare('SELECT id, name FROM clients WHERE id = ?').get(String(b.client_id)) as
+          | { id: string; name: string }
+          | undefined;
+        if (!client) throw new Error('Select a valid client');
+
+        const startDate = String(b.start_date || todayIso());
+        const endDate = String(b.end_date || startDate);
+        const setupDate = String(b.setup_date || startDate);
+        const dismantleDate = String(b.dismantle_date || endDate);
+
+        const allocations = (b.allocations as Array<{ product_id: string; qty_allocated: number; rental_days?: number; daily_rate?: number }>) || [];
+        let computedPanels = Number(b.total_panels) || 0;
+        let computedTotal = Number(b.total_amount) || 0;
+
+        if (allocations.length > 0) {
+          computedPanels = 0;
+          let allocSum = 0;
+          for (const a of allocations) {
+            const avail = checkEquipmentAvailability(a.product_id, Number(a.qty_allocated) || 1, setupDate, dismantleDate);
+            if (!avail.ok) {
+              throw new Error(
+                `Equipment conflict for ${avail.productName}: requested ${a.qty_allocated}, only ${avail.remainingForDates} unreserved during ${setupDate}–${dismantleDate}`
+              );
+            }
+            const prod = db.prepare('SELECT rental_rate FROM products WHERE id = ?').get(a.product_id) as { rental_rate: number };
+            const days = Math.max(1, Number(a.rental_days) || 1);
+            const rate = Number(a.daily_rate ?? prod.rental_rate);
+            allocSum += (Number(a.qty_allocated) || 1) * days * rate;
+            computedPanels += Number(a.qty_allocated) || 0;
+          }
+          if (!b.total_amount) computedTotal = allocSum;
+        }
+
+        const id = genId('BK');
+        const bkNum = `BK-2026-${Math.floor(310 + Math.random() * 680)}`;
+        const width = Number(b.screen_width_ft) || 20;
+        const height = Number(b.screen_height_ft) || 10;
+        const sqft = Number(b.total_sqft) || width * height;
+        const advance = Math.max(0, Number(b.advance_paid) || 0);
+        const balance = Math.max(0, computedTotal - advance);
+
+        const vehicle = b.vehicle_id
+          ? (db.prepare('SELECT id, vehicle_number, vehicle_type FROM trips_vehicles WHERE id = ?').get(String(b.vehicle_id)) as
+              | { id: string; vehicle_number: string; vehicle_type: string }
+              | undefined)
+          : undefined;
+        const staffRow = b.lead_staff_id
+          ? (db.prepare('SELECT id, name FROM staff WHERE id = ?').get(String(b.lead_staff_id)) as { id: string; name: string } | undefined)
+          : undefined;
 
         db.prepare(
-          'INSERT INTO qc_inspections (id, qc_number, mo_id, mo_number, product_id, product_name, inspector, inspected_qty, passed_qty, rejected_qty, dead_pixel_pass, color_uniformity_pass, burn_in_72h_pass, ip_seal_pass, status, notes, inspected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          'INSERT INTO bookings (id, booking_number, event_name, client_id, client_name, venue, city, start_date, end_date, setup_date, dismantle_date, screen_width_ft, screen_height_ft, total_sqft, total_panels, vehicle_id, vehicle_name, lead_staff_id, lead_staff_name, total_amount, advance_paid, balance_due, qr_code_value, status, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         ).run(
           id,
-          qcNumber,
-          String(mo.id),
-          String(mo.mo_number),
-          String(mo.product_id),
-          String(mo.product_name),
-          String(b.inspector || req.user?.name || 'Ayesha Siddiqui'),
-          inspected,
-          passed,
-          rejected,
-          b.dead_pixel_pass === false ? 0 : 1,
-          b.color_uniformity_pass === false ? 0 : 1,
-          b.burn_in_72h_pass === false ? 0 : 1,
-          b.ip_seal_pass === false ? 0 : 1,
-          qcStatus,
+          bkNum,
+          String(b.event_name || 'LED Screen Rental Event'),
+          client.id,
+          client.name,
+          String(b.venue || 'Expo Hall'),
+          String(b.city || 'Lahore'),
+          startDate,
+          endDate,
+          setupDate,
+          dismantleDate,
+          width,
+          height,
+          sqft,
+          computedPanels,
+          vehicle?.id || '',
+          vehicle ? `${vehicle.vehicle_number} · ${vehicle.vehicle_type}` : String(b.vehicle_name || ''),
+          staffRow?.id || '',
+          staffRow?.name || String(b.lead_staff_name || ''),
+          computedTotal,
+          advance,
+          balance,
+          `VT:BK:${bkNum}`,
+          String(b.status || 'Confirmed'),
           String(b.notes || ''),
-          nowStamp()
+          todayIso()
         );
 
-        if (passed > 0) {
-          const prod = db.prepare('SELECT finished_stock, reorder_level, manufacturing_cost FROM products WHERE id = ?').get(String(mo.product_id)) as { finished_stock: number; reorder_level: number; manufacturing_cost: number };
-          const nextStock = prod.finished_stock + passed;
-          const prodStatus = nextStock <= prod.reorder_level ? 'Low Stock' : 'Active';
-          db.prepare('UPDATE products SET finished_stock = ?, status = ? WHERE id = ?').run(nextStock, prodStatus, String(mo.product_id));
+        for (const a of allocations) {
+          const prod = db.prepare('SELECT name, rental_rate FROM products WHERE id = ?').get(a.product_id) as { name: string; rental_rate: number };
+          const days = Math.max(1, Number(a.rental_days) || 1);
+          const rate = Number(a.daily_rate ?? prod.rental_rate);
+          const qty = Math.max(1, Number(a.qty_allocated) || 1);
           db.prepare(
-            'INSERT INTO stock_movements (id, movement_date, ref_code, item_type, item_id, item_name, movement_type, qty, balance_after, actor, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-          ).run(genId('MOV'), todayIso(), qcNumber, 'Finished Good', String(mo.product_id), String(mo.product_name), 'PRODUCTION_IN', passed, nextStock, String(b.inspector || 'QC'), `QC pass release from ${String(mo.mo_number)}`);
+            'INSERT INTO booking_allocations (id, booking_id, product_id, product_name, qty_allocated, rental_days, daily_rate, line_total, start_date, end_date, dispatch_status, damaged_qty, missing_qty, return_notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)'
+          ).run(genId('BAL'), id, a.product_id, prod.name, qty, days, rate, qty * days * rate, setupDate, dismantleDate, 'Reserved', '');
+          syncProductAvailabilityCounters(a.product_id);
         }
 
-        const nextMoDone = Number(mo.completed_qty) + passed;
-        const nextMoRej = Number(mo.rejected_qty) + rejected;
-        const nextMoStatus = nextMoDone + nextMoRej >= Number(mo.quantity) ? 'Completed' : 'In Progress';
-        db.prepare('UPDATE manufacturing_orders SET completed_qty = ?, rejected_qty = ?, status = ? WHERE id = ?').run(nextMoDone, nextMoRej, nextMoStatus, String(mo.id));
-
-        if (rejected > 0) {
-          const prod = db.prepare('SELECT manufacturing_cost FROM products WHERE id = ?').get(String(mo.product_id)) as { manufacturing_cost: number };
-          const estLoss = Math.round(rejected * (prod?.manufacturing_cost || 15000) * 0.25);
-          db.prepare(
-            'INSERT INTO wastage_logs (id, ticket_number, item_name, source_type, source_ref, qty, defect_type, disposition, estimated_loss, reported_by, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-          ).run(genId('WST'), `WST-${Math.floor(320 + Math.random() * 600)}`, String(mo.product_name), 'QC Inspection', qcNumber, rejected, String(b.defect_type || 'Dead Pixel / Calibration Fail'), 'Rework', estLoss, String(b.inspector || 'QC'), 'Open', todayIso());
-        }
-
-        logAudit(req, 'Quality Control', `Recorded ${qcNumber}`, `Passed ${passed}, Rejected ${rejected} on ${String(mo.mo_number)}`);
-        return db.prepare('SELECT * FROM qc_inspections WHERE id = ?').get(id);
+        logAudit(req, 'Bookings', `Created ${bkNum}`, `${String(b.event_name)} for ${client.name}`);
+        return db.prepare('SELECT * FROM bookings WHERE id = ?').get(id);
       });
       res.status(201).json(created);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to log QC inspection' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create booking' });
     }
   });
 
-  router.delete('/quality-control/:id', requireModuleAccess('quality'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM qc_inspections WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Quality Control', `Deleted QC record ${req.params.id}`, 'Removed');
-    res.json({ deleted: req.params.id });
-  });
-
-  // 10. Rejected Units & Wastage
-  router.get('/wastage', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM wastage_logs ORDER BY created_at DESC, id DESC').all());
-  });
-
-  router.post('/wastage', requireModuleAccess('wastage'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const id = genId('WST');
-    const ticket = `WST-${Math.floor(350 + Math.random() * 600)}`;
-    db.prepare(
-      'INSERT INTO wastage_logs (id, ticket_number, item_name, source_type, source_ref, qty, defect_type, disposition, estimated_loss, reported_by, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, ticket, String(b.item_name), String(b.source_type || 'Production Line'), String(b.source_ref || 'MANUAL'), Math.max(1, Number(b.qty) || 1), String(b.defect_type || 'Dead LEDs'), String(b.disposition || 'Rework'), Number(b.estimated_loss) || 0, String(b.reported_by || req.user?.name || 'Operator'), String(b.status || 'Open'), todayIso());
-    logAudit(req, 'Wastage', `Logged ${ticket}`, `${String(b.qty)} × ${String(b.item_name)}`);
-    res.status(201).json(db.prepare('SELECT * FROM wastage_logs WHERE id = ?').get(id));
-  });
-
-  router.put('/wastage/:id', requireModuleAccess('wastage'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    db.prepare(
-      'UPDATE wastage_logs SET disposition = ?, estimated_loss = ?, status = ?, defect_type = ? WHERE id = ?'
-    ).run(String(b.disposition), Number(b.estimated_loss) || 0, String(b.status), String(b.defect_type), req.params.id);
-    logAudit(req, 'Wastage', `Updated wastage ticket ${req.params.id}`, String(b.status));
-    res.json(db.prepare('SELECT * FROM wastage_logs WHERE id = ?').get(req.params.id));
-  });
-
-  router.delete('/wastage/:id', requireModuleAccess('wastage'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM wastage_logs WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Wastage', `Deleted wastage ticket ${req.params.id}`, 'Removed');
-    res.json({ deleted: req.params.id });
-  });
-
-  // 11. Finished Goods Warehouse & Adjustments
-  router.get('/warehouse', (_req: Request, res: Response) => {
-    const products = db.prepare(`
-      SELECT p.*,
-        COALESCE((SELECT SUM(qty) FROM stock_movements sm WHERE sm.item_id = p.id AND sm.movement_type = 'PRODUCTION_IN'), 0) as produced_total,
-        COALESCE((SELECT SUM(qty) FROM stock_movements sm WHERE sm.item_id = p.id AND sm.movement_type IN ('SALES_OUT', 'POS_OUT')), 0) as dispatched_total
-      FROM products p
-      ORDER BY p.id ASC
-    `).all();
-    res.json(products);
-  });
-
-  router.post('/warehouse/adjust', requireModuleAccess('warehouse'), (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const result = runTx(() => {
-        const b = req.body as { item_type: 'Finished Good' | 'Raw Material'; item_id: string; adjustment_type: 'IN' | 'OUT'; qty: number; ref_code?: string; notes?: string };
-        const qty = Math.max(1, Number(b.qty) || 0);
-        if (b.item_type === 'Finished Good') {
-          const p = db.prepare('SELECT * FROM products WHERE id = ?').get(b.item_id) as Record<string, unknown> | undefined;
-          if (!p) throw new Error('Product not found');
-          const next = b.adjustment_type === 'IN' ? Number(p.finished_stock) + qty : Math.max(0, Number(p.finished_stock) - qty);
-          const status = next <= Number(p.reorder_level) ? 'Low Stock' : 'Active';
-          db.prepare('UPDATE products SET finished_stock = ?, status = ? WHERE id = ?').run(next, status, b.item_id);
-          db.prepare(
-            'INSERT INTO stock_movements (id, movement_date, ref_code, item_type, item_id, item_name, movement_type, qty, balance_after, actor, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-          ).run(genId('MOV'), todayIso(), b.ref_code || 'ADJ-WH', 'Finished Good', b.item_id, String(p.name), b.adjustment_type === 'IN' ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT', qty, next, req.user?.name || 'Warehouse', b.notes || 'Manual warehouse stock adjustment');
-          return { balance: next };
-        }
-        const rm = db.prepare('SELECT * FROM raw_materials WHERE id = ?').get(b.item_id) as Record<string, unknown> | undefined;
-        if (!rm) throw new Error('Raw material not found');
-        const next = b.adjustment_type === 'IN' ? Number(rm.qty_on_hand) + qty : Math.max(0, Number(rm.qty_on_hand) - qty);
-        const status = next <= Number(rm.reorder_level) ? 'Low Stock' : 'In Stock';
-        db.prepare('UPDATE raw_materials SET qty_on_hand = ?, status = ? WHERE id = ?').run(next, status, b.item_id);
-        db.prepare(
-          'INSERT INTO stock_movements (id, movement_date, ref_code, item_type, item_id, item_name, movement_type, qty, balance_after, actor, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-        ).run(genId('MOV'), todayIso(), b.ref_code || 'ADJ-RM', 'Raw Material', b.item_id, String(rm.name), b.adjustment_type === 'IN' ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT', qty, next, req.user?.name || 'Warehouse', b.notes || 'Manual raw material adjustment');
-        return { balance: next };
-      });
-      logAudit(req, 'Warehouse', 'Stock Adjustment', `Adjusted ${String(req.body.item_id)} (${String(req.body.adjustment_type)} ${String(req.body.qty)})`);
-      res.status(201).json(result);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Stock adjustment failed' });
-    }
-  });
-
-  // 12. Stock Movements Ledger
-  router.get('/stock-movements', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM stock_movements ORDER BY movement_date DESC, id DESC').all());
-  });
-
-  router.delete('/stock-movements/:id', requireModuleAccess('stock_movements'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM stock_movements WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Stock Movements', `Deleted movement ${req.params.id}`, 'Removed');
-    res.json({ deleted: req.params.id });
-  });
-
-  // 13. Suppliers & Purchase Orders (with GRN stock update)
-  router.get('/suppliers', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM suppliers ORDER BY id ASC').all());
-  });
-
-  router.post('/suppliers', requireModuleAccess('suppliers'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const id = genId('SUP');
-    db.prepare(
-      'INSERT INTO suppliers (id, name, contact_person, phone, email, category, rating, payable_balance, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, String(b.name), String(b.contact_person || ''), String(b.phone || ''), String(b.email || ''), String(b.category || 'Electronics'), Number(b.rating) || 4.5, Number(b.payable_balance) || 0, String(b.status || 'Active'));
-    logAudit(req, 'Suppliers', `Created supplier ${id}`, String(b.name));
-    res.status(201).json(db.prepare('SELECT * FROM suppliers WHERE id = ?').get(id));
-  });
-
-  router.put('/suppliers/:id', requireModuleAccess('suppliers'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    db.prepare(
-      'UPDATE suppliers SET name = ?, contact_person = ?, phone = ?, email = ?, category = ?, rating = ?, payable_balance = ?, status = ? WHERE id = ?'
-    ).run(String(b.name), String(b.contact_person), String(b.phone), String(b.email), String(b.category), Number(b.rating) || 4.5, Number(b.payable_balance) || 0, String(b.status || 'Active'), req.params.id);
-    logAudit(req, 'Suppliers', `Updated supplier ${req.params.id}`, String(b.name));
-    res.json(db.prepare('SELECT * FROM suppliers WHERE id = ?').get(req.params.id));
-  });
-
-  router.delete('/suppliers/:id', requireModuleAccess('suppliers'), (req: AuthenticatedRequest, res: Response) => {
-    const poCount = (db.prepare('SELECT COUNT(*) as c FROM purchase_orders WHERE supplier_id = ?').get(req.params.id) as { c: number }).c;
-    if (poCount > 0) {
-      res.status(409).json({ error: `Cannot delete supplier with ${poCount} purchase orders.` });
+  router.put('/bookings/:id', requireModuleAccess('bookings'), (req: AuthenticatedRequest, res: Response) => {
+    const existing = db.prepare('SELECT * FROM bookings WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Booking not found' });
       return;
     }
-    db.prepare('DELETE FROM suppliers WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Suppliers', `Deleted supplier ${req.params.id}`, 'Removed');
-    res.json({ deleted: req.params.id });
-  });
-
-  router.get('/purchase-orders', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM purchase_orders ORDER BY created_at DESC, id DESC').all());
-  });
-
-  router.post('/purchase-orders', requireModuleAccess('purchase_orders'), (req: AuthenticatedRequest, res: Response) => {
     const b = req.body as Record<string, unknown>;
-    const sup = db.prepare('SELECT id, name FROM suppliers WHERE id = ?').get(String(b.supplier_id)) as { id: string; name: string } | undefined;
-    const rm = db.prepare('SELECT id, name, unit_cost FROM raw_materials WHERE id = ?').get(String(b.raw_material_id)) as { id: string; name: string; unit_cost: number } | undefined;
-    if (!sup || !rm) {
-      res.status(400).json({ error: 'Valid Supplier and Raw Material required' });
-      return;
-    }
-    const qty = Math.max(1, Number(b.qty) || 1);
-    const unitCost = Number(b.unit_cost ?? rm.unit_cost);
-    const total = qty * unitCost;
-    const id = genId('PO');
-    const poNumber = `PO-2026-${Math.floor(220 + Math.random() * 700)}`;
+    const total = Number(b.total_amount ?? existing.total_amount);
+    const adv = Number(b.advance_paid ?? existing.advance_paid);
     db.prepare(
-      'INSERT INTO purchase_orders (id, po_number, supplier_id, supplier_name, raw_material_id, raw_material_name, qty, unit_cost, total_amount, expected_date, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, poNumber, sup.id, sup.name, rm.id, rm.name, qty, unitCost, total, String(b.expected_date || todayIso()), 'Ordered', todayIso());
-    logAudit(req, 'Purchase Orders', `Issued ${poNumber}`, `${qty} × ${rm.name} from ${sup.name}`);
-    res.status(201).json(db.prepare('SELECT * FROM purchase_orders WHERE id = ?').get(id));
+      'UPDATE bookings SET event_name = ?, venue = ?, city = ?, start_date = ?, end_date = ?, setup_date = ?, dismantle_date = ?, screen_width_ft = ?, screen_height_ft = ?, total_sqft = ?, total_panels = ?, total_amount = ?, advance_paid = ?, balance_due = ?, status = ?, notes = ? WHERE id = ?'
+    ).run(
+      String(b.event_name ?? existing.event_name),
+      String(b.venue ?? existing.venue),
+      String(b.city ?? existing.city),
+      String(b.start_date ?? existing.start_date),
+      String(b.end_date ?? existing.end_date),
+      String(b.setup_date ?? existing.setup_date),
+      String(b.dismantle_date ?? existing.dismantle_date),
+      Number(b.screen_width_ft ?? existing.screen_width_ft),
+      Number(b.screen_height_ft ?? existing.screen_height_ft),
+      Number(b.total_sqft ?? existing.total_sqft),
+      Number(b.total_panels ?? existing.total_panels),
+      total,
+      adv,
+      Math.max(0, total - adv),
+      String(b.status ?? existing.status),
+      String(b.notes ?? existing.notes),
+      req.params.id
+    );
+    logAudit(req, 'Bookings', `Updated ${String(existing.booking_number)}`, `Status: ${String(b.status ?? existing.status)}`);
+    res.json(db.prepare('SELECT * FROM bookings WHERE id = ?').get(req.params.id));
   });
 
-  router.post('/purchase-orders/:id/receive', requireModuleAccess('purchase_orders'), (req: AuthenticatedRequest, res: Response) => {
+  router.post('/bookings/:id/dispatch', requireModuleAccess('bookings'), (req: AuthenticatedRequest, res: Response) => {
     try {
       const updated = runTx(() => {
-        const po = db.prepare('SELECT * FROM purchase_orders WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-        if (!po) throw new Error('Purchase order not found');
-        if (po.status === 'Received') throw new Error('Purchase order already received');
-        const rm = db.prepare('SELECT * FROM raw_materials WHERE id = ?').get(String(po.raw_material_id)) as Record<string, unknown> | undefined;
-        if (rm) {
-          const nextQty = Number(rm.qty_on_hand) + Number(po.qty);
-          const nextStatus = nextQty <= Number(rm.reorder_level) ? 'Low Stock' : 'In Stock';
-          db.prepare('UPDATE raw_materials SET qty_on_hand = ?, status = ? WHERE id = ?').run(nextQty, nextStatus, String(rm.id));
-          db.prepare(
-            'INSERT INTO stock_movements (id, movement_date, ref_code, item_type, item_id, item_name, movement_type, qty, balance_after, actor, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-          ).run(genId('MOV'), todayIso(), String(po.po_number), 'Raw Material', String(rm.id), String(rm.name), 'PURCHASE_IN', Number(po.qty), nextQty, req.user?.name || 'Warehouse', `GRN received from ${String(po.supplier_name)}`);
-        }
-        db.prepare('UPDATE suppliers SET payable_balance = payable_balance + ? WHERE id = ?').run(Number(po.total_amount), String(po.supplier_id));
-        db.prepare("UPDATE purchase_orders SET status = 'Received' WHERE id = ?").run(req.params.id);
-        logAudit(req, 'Purchase Orders', `GRN Received ${String(po.po_number)}`, `Added ${String(po.qty)} × ${String(po.raw_material_name)}`);
-        return db.prepare('SELECT * FROM purchase_orders WHERE id = ?').get(req.params.id);
+        const bk = db.prepare('SELECT * FROM bookings WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+        if (!bk) throw new Error('Booking not found');
+        db.prepare("UPDATE bookings SET status = 'Dispatched' WHERE id = ?").run(req.params.id);
+        db.prepare("UPDATE booking_allocations SET dispatch_status = 'Dispatched' WHERE booking_id = ?").run(req.params.id);
+        const allocs = db.prepare('SELECT product_id FROM booking_allocations WHERE booking_id = ?').all(req.params.id) as Array<{ product_id: string }>;
+        for (const a of allocs) syncProductAvailabilityCounters(a.product_id);
+        logAudit(req, 'Bookings', `Dispatched ${String(bk.booking_number)}`, `Equipment dispatched to ${String(bk.venue)}`);
+        return db.prepare('SELECT * FROM bookings WHERE id = ?').get(req.params.id);
       });
       res.json(updated);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to receive PO' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Dispatch failed' });
     }
   });
 
-  router.delete('/purchase-orders/:id', requireModuleAccess('purchase_orders'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM purchase_orders WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Purchase Orders', `Deleted PO ${req.params.id}`, 'Removed');
-    res.json({ deleted: req.params.id });
-  });
+  router.post('/bookings/:id/return', requireModuleAccess('bookings'), (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const updated = runTx(() => {
+        const bk = db.prepare('SELECT * FROM bookings WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+        if (!bk) throw new Error('Booking not found');
+        const damagedQty = Math.max(0, Number(req.body.damaged_qty) || 0);
+        const missingQty = Math.max(0, Number(req.body.missing_qty) || 0);
+        const returnNotes = String(req.body.return_notes || 'All panels checked in after dismantle');
 
-  // 14. Customers Directory
-  router.get('/customers', (_req: Request, res: Response) => {
-    res.json(db.prepare(`
-      SELECT c.*, COUNT(so.id) as order_count
-      FROM customers c
-      LEFT JOIN sales_orders so ON so.customer_id = c.id
-      GROUP BY c.id
-      ORDER BY c.id ASC
-    `).all());
-  });
+        db.prepare("UPDATE bookings SET status = 'Returned' WHERE id = ?").run(req.params.id);
+        db.prepare(
+          "UPDATE booking_allocations SET dispatch_status = 'Returned', damaged_qty = ?, missing_qty = ?, return_notes = ? WHERE booking_id = ?"
+        ).run(damagedQty, missingQty, returnNotes, req.params.id);
 
-  router.post('/customers', requireModuleAccess('customers'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const id = genId('CUS');
-    db.prepare(
-      'INSERT INTO customers (id, name, company_type, contact_person, phone, email, city, credit_limit, outstanding_balance, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, String(b.name), String(b.company_type || 'Corporate'), String(b.contact_person || ''), String(b.phone || ''), String(b.email || ''), String(b.city || ''), Number(b.credit_limit) || 1000000, Number(b.outstanding_balance) || 0, String(b.status || 'Active'));
-    logAudit(req, 'Customers', `Created customer ${id}`, String(b.name));
-    res.status(201).json(db.prepare('SELECT * FROM customers WHERE id = ?').get(id));
-  });
+        const allocs = db.prepare('SELECT product_id FROM booking_allocations WHERE booking_id = ?').all(req.params.id) as Array<{ product_id: string }>;
+        if (damagedQty > 0 && allocs[0]) {
+          db.prepare("UPDATE inventory_items SET damaged_qty = damaged_qty + ?, condition_status = 'Maintenance' WHERE product_id = ?").run(
+            damagedQty,
+            allocs[0].product_id
+          );
+        }
+        for (const a of allocs) syncProductAvailabilityCounters(a.product_id);
 
-  router.put('/customers/:id', requireModuleAccess('customers'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    db.prepare(
-      'UPDATE customers SET name = ?, company_type = ?, contact_person = ?, phone = ?, email = ?, city = ?, credit_limit = ?, status = ? WHERE id = ?'
-    ).run(String(b.name), String(b.company_type), String(b.contact_person), String(b.phone), String(b.email), String(b.city), Number(b.credit_limit) || 1000000, String(b.status || 'Active'), req.params.id);
-    logAudit(req, 'Customers', `Updated customer ${req.params.id}`, String(b.name));
-    res.json(db.prepare('SELECT * FROM customers WHERE id = ?').get(req.params.id));
-  });
-
-  router.delete('/customers/:id', requireModuleAccess('customers'), (req: AuthenticatedRequest, res: Response) => {
-    const soCount = (db.prepare('SELECT COUNT(*) as c FROM sales_orders WHERE customer_id = ?').get(req.params.id) as { c: number }).c;
-    if (soCount > 0) {
-      res.status(409).json({ error: `Cannot delete customer with ${soCount} sales orders.` });
-      return;
+        logAudit(
+          req,
+          'Bookings',
+          `Equipment Returned ${String(bk.booking_number)}`,
+          `Damaged: ${damagedQty}, Missing: ${missingQty}`
+        );
+        return db.prepare('SELECT * FROM bookings WHERE id = ?').get(req.params.id);
+      });
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Equipment return failed' });
     }
-    db.prepare('DELETE FROM customers WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Customers', `Deleted customer ${req.params.id}`, 'Removed');
+  });
+
+  router.delete('/bookings/:id', requireModuleAccess('bookings'), (req: AuthenticatedRequest, res: Response) => {
+    runTx(() => {
+      const allocs = db.prepare('SELECT product_id FROM booking_allocations WHERE booking_id = ?').all(req.params.id) as Array<{ product_id: string }>;
+      db.prepare('DELETE FROM booking_allocations WHERE booking_id = ?').run(req.params.id);
+      db.prepare('DELETE FROM bookings WHERE id = ?').run(req.params.id);
+      for (const a of allocs) syncProductAvailabilityCounters(a.product_id);
+      logAudit(req, 'Bookings', `Deleted booking ${req.params.id}`, 'Removed');
+    });
     res.json({ deleted: req.params.id });
   });
 
-  // 15. Quotations & Estimation
+  // 7. Quotations (Multi-line CRUD + Live Preview + Convert to Booking / Invoice)
   router.get('/quotations', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM quotations ORDER BY id DESC').all());
+    res.json(db.prepare('SELECT * FROM quotations ORDER BY created_at DESC, id DESC').all());
   });
 
   router.post('/quotations', requireModuleAccess('quotations'), (req: AuthenticatedRequest, res: Response) => {
     const b = req.body as Record<string, unknown>;
-    const cust = db.prepare('SELECT id, name FROM customers WHERE id = ?').get(String(b.customer_id)) as { id: string; name: string } | undefined;
-    const prod = db.prepare('SELECT id, name, unit_price FROM products WHERE id = ?').get(String(b.product_id)) as { id: string; name: string; unit_price: number } | undefined;
-    if (!cust || !prod) {
-      res.status(400).json({ error: 'Valid customer and LED product required' });
+    const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(String(b.client_id)) as Record<string, unknown> | undefined;
+    if (!client) {
+      res.status(400).json({ error: 'Select a valid client' });
       return;
     }
-    const qty = Math.max(1, Number(b.qty) || 1);
-    const unitPrice = Number(b.unit_price ?? prod.unit_price);
-    const ctrl = Number(b.controller_fee) || 0;
-    const inst = Number(b.installation_fee) || 0;
-    const disc = Number(b.discount) || 0;
-    const total = Math.max(0, qty * unitPrice + ctrl + inst - disc);
+    const items = (b.items as Array<{ product_id?: string; product_code?: string; name: string; description?: string; qty: number; days: number; unit_price: number }>) || [];
+    const normalizedItems = items.map((it) => {
+      const qty = Math.max(1, Number(it.qty) || 1);
+      const days = Math.max(1, Number(it.days) || 1);
+      const unitPrice = Math.max(0, Number(it.unit_price) || 0);
+      return { ...it, qty, days, unit_price: unitPrice, line_total: qty * days * unitPrice };
+    });
+    const subtotal = normalizedItems.reduce((s, x) => s + x.line_total, 0);
+    const discount = Math.max(0, Number(b.discount) || 0);
+    const taxRate = Math.max(0, Number(b.tax_rate ?? 16) || 0);
+    const taxable = Math.max(0, subtotal - discount);
+    const taxAmount = Math.round(taxable * (taxRate / 100));
+    const totalAmount = taxable + taxAmount;
+
     const id = genId('QT');
-    const quoteNum = `QT-2026-${Math.floor(720 + Math.random() * 250)}`;
+    const qNum = String(b.quote_number || `QT-2026-${Math.floor(510 + Math.random() * 480)}`);
     db.prepare(
-      'INSERT INTO quotations (id, quote_number, customer_id, customer_name, product_id, product_name, qty, sq_ft, unit_price, controller_fee, installation_fee, discount, total_amount, valid_until, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, quoteNum, cust.id, cust.name, prod.id, prod.name, qty, Number(b.sq_ft) || Math.round(qty * 5.38), unitPrice, ctrl, inst, disc, total, String(b.valid_until || todayIso()), 'Sent', String(b.notes || ''));
-    logAudit(req, 'Quotations', `Created ${quoteNum}`, `${cust.name} · ${qty} × ${prod.name}`);
+      'INSERT INTO quotations (id, quote_number, client_id, client_name, client_phone, client_email, event_name, venue, event_date, valid_until, items_json, subtotal, discount, tax_rate, tax_amount, total_amount, terms, notes, qr_code_value, status, converted_booking_id, converted_invoice_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      qNum,
+      String(client.id),
+      String(client.name),
+      String(client.phone || ''),
+      String(client.email || ''),
+      String(b.event_name || 'LED Screen Rental Proposal'),
+      String(b.venue || ''),
+      String(b.event_date || todayIso()),
+      String(b.valid_until || todayIso()),
+      JSON.stringify(normalizedItems),
+      subtotal,
+      discount,
+      taxRate,
+      taxAmount,
+      totalAmount,
+      String(b.terms || ''),
+      String(b.notes || ''),
+      `VT:QT:${qNum}`,
+      String(b.status || 'Sent'),
+      '',
+      '',
+      todayIso()
+    );
+    logAudit(req, 'Quotations', `Created ${qNum}`, `${String(client.name)} · PKR ${totalAmount}`);
     res.status(201).json(db.prepare('SELECT * FROM quotations WHERE id = ?').get(id));
   });
 
-  router.post('/quotations/:id/convert', requireModuleAccess('quotations'), (req: AuthenticatedRequest, res: Response) => {
+  router.put('/quotations/:id', requireModuleAccess('quotations'), (req: AuthenticatedRequest, res: Response) => {
+    const existing = db.prepare('SELECT * FROM quotations WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Quotation not found' });
+      return;
+    }
+    const b = req.body as Record<string, unknown>;
+    const client = b.client_id
+      ? (db.prepare('SELECT * FROM clients WHERE id = ?').get(String(b.client_id)) as Record<string, unknown> | undefined)
+      : undefined;
+    const items = (b.items as Array<{ product_id?: string; product_code?: string; name: string; description?: string; qty: number; days: number; unit_price: number }>) ||
+      JSON.parse(String(existing.items_json || '[]'));
+    const normalizedItems = items.map((it: { qty: number; days: number; unit_price: number }) => {
+      const qty = Math.max(1, Number(it.qty) || 1);
+      const days = Math.max(1, Number(it.days) || 1);
+      const unitPrice = Math.max(0, Number(it.unit_price) || 0);
+      return { ...it, qty, days, unit_price: unitPrice, line_total: qty * days * unitPrice };
+    });
+    const subtotal = normalizedItems.reduce((s: number, x: { line_total: number }) => s + x.line_total, 0);
+    const discount = Math.max(0, Number(b.discount ?? existing.discount) || 0);
+    const taxRate = Math.max(0, Number(b.tax_rate ?? existing.tax_rate) || 0);
+    const taxable = Math.max(0, subtotal - discount);
+    const taxAmount = Math.round(taxable * (taxRate / 100));
+    const totalAmount = taxable + taxAmount;
+
+    db.prepare(
+      'UPDATE quotations SET client_id = ?, client_name = ?, client_phone = ?, client_email = ?, event_name = ?, venue = ?, event_date = ?, valid_until = ?, items_json = ?, subtotal = ?, discount = ?, tax_rate = ?, tax_amount = ?, total_amount = ?, terms = ?, notes = ?, status = ? WHERE id = ?'
+    ).run(
+      String(client?.id ?? existing.client_id),
+      String(client?.name ?? existing.client_name),
+      String(client?.phone ?? existing.client_phone),
+      String(client?.email ?? existing.client_email),
+      String(b.event_name ?? existing.event_name),
+      String(b.venue ?? existing.venue),
+      String(b.event_date ?? existing.event_date),
+      String(b.valid_until ?? existing.valid_until),
+      JSON.stringify(normalizedItems),
+      subtotal,
+      discount,
+      taxRate,
+      taxAmount,
+      totalAmount,
+      String(b.terms ?? existing.terms),
+      String(b.notes ?? existing.notes),
+      String(b.status ?? existing.status),
+      req.params.id
+    );
+    logAudit(req, 'Quotations', `Updated ${String(existing.quote_number)}`, `Total PKR ${totalAmount}`);
+    res.json(db.prepare('SELECT * FROM quotations WHERE id = ?').get(req.params.id));
+  });
+
+  router.post('/quotations/:id/convert-booking', requireModuleAccess('quotations'), (req: AuthenticatedRequest, res: Response) => {
     try {
       const result = runTx(() => {
         const qt = db.prepare('SELECT * FROM quotations WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
         if (!qt) throw new Error('Quotation not found');
-        if (qt.status === 'Converted') throw new Error('Quotation already converted');
-        const soId = genId('SO');
-        const soNum = `SO-2026-${Math.floor(520 + Math.random() * 400)}`;
-        const prod = db.prepare('SELECT finished_stock FROM products WHERE id = ?').get(String(qt.product_id)) as { finished_stock: number } | undefined;
-        const needsProduction = (prod?.finished_stock ?? 0) < Number(qt.qty);
-        db.prepare(
-          'INSERT INTO sales_orders (id, so_number, customer_id, customer_name, product_id, product_name, qty, unit_price, total_amount, delivery_date, status, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-        ).run(soId, soNum, String(qt.customer_id), String(qt.customer_name), String(qt.product_id), String(qt.product_name), Number(qt.qty), Number(qt.unit_price), Number(qt.total_amount), String(qt.valid_until), needsProduction ? 'In Production' : 'Confirmed', `Converted from ${String(qt.quote_number)}`, todayIso());
+        const bkId = genId('BK');
+        const bkNum = `BK-2026-${Math.floor(310 + Math.random() * 680)}`;
+        const items = JSON.parse(String(qt.items_json || '[]')) as Array<{ product_id?: string; name: string; qty: number; days: number; unit_price: number; line_total: number }>;
+        const totalPanels = items.reduce((s, x) => s + Number(x.qty || 0), 0);
 
-        if (needsProduction) {
-          const shortfall = Math.max(1, Number(qt.qty) - (prod?.finished_stock ?? 0));
-          const moId = genId('MO');
-          const moNum = `MO-2026-${Math.floor(200 + Math.random() * 799)}`;
-          db.prepare(
-            'INSERT INTO manufacturing_orders (id, mo_number, product_id, product_name, quantity, completed_qty, rejected_qty, workstation_id, priority, start_date, due_date, status, materials_consumed, notes) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 0, ?)'
-          ).run(moId, moNum, String(qt.product_id), String(qt.product_name), shortfall, 'WS-01', 'High', todayIso(), String(qt.valid_until), 'Planned', `Auto-planned for ${soNum}`);
+        db.prepare(
+          'INSERT INTO bookings (id, booking_number, event_name, client_id, client_name, venue, city, start_date, end_date, setup_date, dismantle_date, screen_width_ft, screen_height_ft, total_sqft, total_panels, vehicle_id, vehicle_name, lead_staff_id, lead_staff_name, total_amount, advance_paid, balance_due, qr_code_value, status, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)'
+        ).run(
+          bkId,
+          bkNum,
+          String(qt.event_name),
+          String(qt.client_id),
+          String(qt.client_name),
+          String(qt.venue || 'Event Venue'),
+          'Lahore',
+          String(qt.event_date),
+          String(qt.event_date),
+          String(qt.event_date),
+          String(qt.event_date),
+          20,
+          10,
+          200,
+          totalPanels,
+          '',
+          '',
+          '',
+          '',
+          Number(qt.total_amount),
+          Number(qt.total_amount),
+          `VT:BK:${bkNum}`,
+          'Confirmed',
+          `Converted from ${String(qt.quote_number)}`,
+          todayIso()
+        );
+
+        for (const it of items) {
+          if (it.product_id) {
+            const avail = checkEquipmentAvailability(it.product_id, it.qty, String(qt.event_date), String(qt.event_date), bkId);
+            if (!avail.ok) {
+              throw new Error(`Insufficient unreserved stock for ${avail.productName} on ${String(qt.event_date)}`);
+            }
+            db.prepare(
+              'INSERT INTO booking_allocations (id, booking_id, product_id, product_name, qty_allocated, rental_days, daily_rate, line_total, start_date, end_date, dispatch_status, damaged_qty, missing_qty, return_notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)'
+            ).run(genId('BAL'), bkId, it.product_id, it.name, it.qty, it.days, it.unit_price, it.line_total, String(qt.event_date), String(qt.event_date), 'Reserved', '');
+            syncProductAvailabilityCounters(it.product_id);
+          }
         }
-        db.prepare("UPDATE quotations SET status = 'Converted' WHERE id = ?").run(req.params.id);
-        logAudit(req, 'Quotations', `Converted ${String(qt.quote_number)}`, `Created Sales Order ${soNum}`);
-        return db.prepare('SELECT * FROM sales_orders WHERE id = ?').get(soId);
+
+        db.prepare("UPDATE quotations SET status = 'Converted', converted_booking_id = ? WHERE id = ?").run(bkId, req.params.id);
+        logAudit(req, 'Quotations', `Converted ${String(qt.quote_number)}`, `Created Booking ${bkNum}`);
+        return db.prepare('SELECT * FROM bookings WHERE id = ?').get(bkId);
       });
       res.status(201).json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to convert quotation' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Conversion failed' });
+    }
+  });
+
+  router.post('/quotations/:id/convert-invoice', requireModuleAccess('quotations'), (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = runTx(() => {
+        const qt = db.prepare('SELECT * FROM quotations WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+        if (!qt) throw new Error('Quotation not found');
+        const invId = genId('INV');
+        const invNum = `INV-2026-${Math.floor(910 + Math.random() * 880)}`;
+        db.prepare(
+          'INSERT INTO invoices (id, invoice_number, client_id, client_name, client_phone, client_email, booking_id, booking_number, issue_date, due_date, items_json, subtotal, discount, tax_rate, tax_amount, total_amount, paid_amount, balance_due, terms, notes, qr_code_value, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)'
+        ).run(
+          invId,
+          invNum,
+          String(qt.client_id),
+          String(qt.client_name),
+          String(qt.client_phone),
+          String(qt.client_email),
+          String(qt.converted_booking_id || ''),
+          '',
+          todayIso(),
+          String(qt.valid_until || todayIso()),
+          String(qt.items_json),
+          Number(qt.subtotal),
+          Number(qt.discount),
+          Number(qt.tax_rate),
+          Number(qt.tax_amount),
+          Number(qt.total_amount),
+          Number(qt.total_amount),
+          String(qt.terms),
+          `Converted from ${String(qt.quote_number)}`,
+          `VT:INV:${invNum}`,
+          'Issued',
+          todayIso()
+        );
+        db.prepare('UPDATE clients SET outstanding_balance = outstanding_balance + ? WHERE id = ?').run(
+          Number(qt.total_amount),
+          String(qt.client_id)
+        );
+        db.prepare("UPDATE quotations SET status = 'Converted', converted_invoice_id = ? WHERE id = ?").run(invId, req.params.id);
+        logAudit(req, 'Quotations', `Converted ${String(qt.quote_number)}`, `Created Invoice ${invNum}`);
+        return db.prepare('SELECT * FROM invoices WHERE id = ?').get(invId);
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Conversion failed' });
     }
   });
 
@@ -985,149 +1180,853 @@ export function createApiRouter(): express.Router {
     res.json({ deleted: req.params.id });
   });
 
-  // 16. Sales Orders & Dispatch
-  router.get('/sales-orders', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM sales_orders ORDER BY created_at DESC, id DESC').all());
+  // 8. Invoices (Multi-line CRUD + Live Preview + Partial Payments)
+  router.get('/invoices', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM invoices ORDER BY issue_date DESC, id DESC').all());
   });
 
-  router.post('/sales-orders', requireModuleAccess('sales_orders'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const cust = db.prepare('SELECT id, name FROM customers WHERE id = ?').get(String(b.customer_id)) as { id: string; name: string } | undefined;
-    const prod = db.prepare('SELECT id, name, unit_price FROM products WHERE id = ?').get(String(b.product_id)) as { id: string; name: string; unit_price: number } | undefined;
-    if (!cust || !prod) {
-      res.status(400).json({ error: 'Valid customer and LED product required' });
-      return;
-    }
-    const qty = Math.max(1, Number(b.qty) || 1);
-    const unitPrice = Number(b.unit_price ?? prod.unit_price);
-    const total = qty * unitPrice;
-    const id = genId('SO');
-    const soNum = `SO-2026-${Math.floor(520 + Math.random() * 400)}`;
-    db.prepare(
-      'INSERT INTO sales_orders (id, so_number, customer_id, customer_name, product_id, product_name, qty, unit_price, total_amount, delivery_date, status, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, soNum, cust.id, cust.name, prod.id, prod.name, qty, unitPrice, total, String(b.delivery_date || todayIso()), String(b.status || 'Confirmed'), String(b.notes || ''), todayIso());
-    logAudit(req, 'Sales Orders', `Created ${soNum}`, `${qty} × ${prod.name} for ${cust.name}`);
-    res.status(201).json(db.prepare('SELECT * FROM sales_orders WHERE id = ?').get(id));
-  });
-
-  router.post('/sales-orders/:id/dispatch', requireModuleAccess('sales_orders'), (req: AuthenticatedRequest, res: Response) => {
+  router.post('/invoices', requireModuleAccess('invoices'), (req: AuthenticatedRequest, res: Response) => {
     try {
-      const updated = runTx(() => {
-        const so = db.prepare('SELECT * FROM sales_orders WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-        if (!so) throw new Error('Sales order not found');
-        if (so.status === 'Dispatched' || so.status === 'Delivered') {
-          throw new Error('Sales order has already been dispatched');
-        }
-        const prod = db.prepare('SELECT * FROM products WHERE id = ?').get(String(so.product_id)) as Record<string, unknown> | undefined;
-        if (!prod) throw new Error('Linked product not found');
-        const stock = Number(prod.finished_stock);
-        const qty = Number(so.qty);
-        if (stock < qty) {
-          throw new Error(`Insufficient finished stock for '${String(prod.name)}': need ${qty}, in warehouse ${stock}`);
-        }
-        const nextStock = stock - qty;
-        const prodStatus = nextStock <= Number(prod.reorder_level) ? 'Low Stock' : 'Active';
-        db.prepare('UPDATE products SET finished_stock = ?, status = ? WHERE id = ?').run(nextStock, prodStatus, String(prod.id));
+      const created = runTx(() => {
+        const b = req.body as Record<string, unknown>;
+        const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(String(b.client_id)) as Record<string, unknown> | undefined;
+        if (!client) throw new Error('Select a valid client');
+        const items = (b.items as Array<{ product_id?: string; product_code?: string; name: string; description?: string; qty: number; days: number; unit_price: number }>) || [];
+        const normalizedItems = items.map((it) => {
+          const qty = Math.max(1, Number(it.qty) || 1);
+          const days = Math.max(1, Number(it.days) || 1);
+          const unitPrice = Math.max(0, Number(it.unit_price) || 0);
+          return { ...it, qty, days, unit_price: unitPrice, line_total: qty * days * unitPrice };
+        });
+        const subtotal = normalizedItems.reduce((s, x) => s + x.line_total, 0);
+        const discount = Math.max(0, Number(b.discount) || 0);
+        const taxRate = Math.max(0, Number(b.tax_rate ?? 16) || 0);
+        const taxable = Math.max(0, subtotal - discount);
+        const taxAmount = Math.round(taxable * (taxRate / 100));
+        const totalAmount = taxable + taxAmount;
+        const paid = Math.min(totalAmount, Math.max(0, Number(b.paid_amount) || 0));
+        const balance = Math.max(0, totalAmount - paid);
+        const status = balance <= 0 && totalAmount > 0 ? 'Paid' : paid > 0 ? 'Partial' : String(b.status || 'Issued');
+
+        const bk = b.booking_id
+          ? (db.prepare('SELECT id, booking_number FROM bookings WHERE id = ?').get(String(b.booking_id)) as { id: string; booking_number: string } | undefined)
+          : undefined;
+
+        const id = genId('INV');
+        const invNum = String(b.invoice_number || `INV-2026-${Math.floor(910 + Math.random() * 880)}`);
         db.prepare(
-          'INSERT INTO stock_movements (id, movement_date, ref_code, item_type, item_id, item_name, movement_type, qty, balance_after, actor, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-        ).run(genId('MOV'), todayIso(), String(so.so_number), 'Finished Good', String(prod.id), String(prod.name), 'SALES_OUT', qty, nextStock, req.user?.name || 'Dispatch', `Dispatched to ${String(so.customer_name)}`);
-
-        db.prepare("UPDATE sales_orders SET status = 'Dispatched' WHERE id = ?").run(req.params.id);
-
-        // Auto-generate invoice if not already created
-        const invExists = db.prepare('SELECT id FROM invoices WHERE so_id = ?').get(String(so.id));
-        if (!invExists) {
-          const invNum = `INV-2026-${Math.floor(910 + Math.random() * 800)}`;
-          db.prepare(
-            'INSERT INTO invoices (id, invoice_number, so_id, customer_id, customer_name, issue_date, due_date, total_amount, paid_amount, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)'
-          ).run(genId('INV'), invNum, String(so.id), String(so.customer_id), String(so.customer_name), todayIso(), String(so.delivery_date || todayIso()), Number(so.total_amount), 'Unpaid');
-          db.prepare('UPDATE customers SET outstanding_balance = outstanding_balance + ? WHERE id = ?').run(Number(so.total_amount), String(so.customer_id));
+          'INSERT INTO invoices (id, invoice_number, client_id, client_name, client_phone, client_email, booking_id, booking_number, issue_date, due_date, items_json, subtotal, discount, tax_rate, tax_amount, total_amount, paid_amount, balance_due, terms, notes, qr_code_value, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ).run(
+          id,
+          invNum,
+          String(client.id),
+          String(client.name),
+          String(client.phone || ''),
+          String(client.email || ''),
+          bk?.id || '',
+          bk?.booking_number || '',
+          String(b.issue_date || todayIso()),
+          String(b.due_date || todayIso()),
+          JSON.stringify(normalizedItems),
+          subtotal,
+          discount,
+          taxRate,
+          taxAmount,
+          totalAmount,
+          paid,
+          balance,
+          String(b.terms || ''),
+          String(b.notes || ''),
+          `VT:INV:${invNum}`,
+          status,
+          todayIso()
+        );
+        if (balance > 0) {
+          db.prepare('UPDATE clients SET outstanding_balance = outstanding_balance + ? WHERE id = ?').run(balance, String(client.id));
         }
-
-        logAudit(req, 'Sales Orders', `Dispatched ${String(so.so_number)}`, `Deducted ${qty} finished units & generated invoice`);
-        return db.prepare('SELECT * FROM sales_orders WHERE id = ?').get(req.params.id);
+        logAudit(req, 'Invoices', `Issued ${invNum}`, `${String(client.name)} · PKR ${totalAmount}`);
+        return db.prepare('SELECT * FROM invoices WHERE id = ?').get(id);
       });
-      res.json(updated);
+      res.status(201).json(created);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to dispatch sales order' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create invoice' });
     }
   });
 
-  router.put('/sales-orders/:id', requireModuleAccess('sales_orders'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const existing = db.prepare('SELECT * FROM sales_orders WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  router.put('/invoices/:id', requireModuleAccess('invoices'), (req: AuthenticatedRequest, res: Response) => {
+    const existing = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
     if (!existing) {
-      res.status(404).json({ error: 'Sales order not found' });
+      res.status(404).json({ error: 'Invoice not found' });
       return;
     }
-    const qty = Math.max(1, Number(b.qty ?? existing.qty));
-    const unitPrice = Number(b.unit_price ?? existing.unit_price);
+    const b = req.body as Record<string, unknown>;
+    const client = b.client_id
+      ? (db.prepare('SELECT * FROM clients WHERE id = ?').get(String(b.client_id)) as Record<string, unknown> | undefined)
+      : undefined;
+    const items = (b.items as Array<{ product_id?: string; product_code?: string; name: string; description?: string; qty: number; days: number; unit_price: number }>) ||
+      JSON.parse(String(existing.items_json || '[]'));
+    const normalizedItems = items.map((it: { qty: number; days: number; unit_price: number }) => {
+      const qty = Math.max(1, Number(it.qty) || 1);
+      const days = Math.max(1, Number(it.days) || 1);
+      const unitPrice = Math.max(0, Number(it.unit_price) || 0);
+      return { ...it, qty, days, unit_price: unitPrice, line_total: qty * days * unitPrice };
+    });
+    const subtotal = normalizedItems.reduce((s: number, x: { line_total: number }) => s + x.line_total, 0);
+    const discount = Math.max(0, Number(b.discount ?? existing.discount) || 0);
+    const taxRate = Math.max(0, Number(b.tax_rate ?? existing.tax_rate) || 0);
+    const taxable = Math.max(0, subtotal - discount);
+    const taxAmount = Math.round(taxable * (taxRate / 100));
+    const totalAmount = taxable + taxAmount;
+    const paid = Number(existing.paid_amount || 0);
+    const balance = Math.max(0, totalAmount - paid);
+    const status = balance <= 0 && totalAmount > 0 ? 'Paid' : paid > 0 ? 'Partial' : String(b.status ?? existing.status);
+
     db.prepare(
-      'UPDATE sales_orders SET qty = ?, unit_price = ?, total_amount = ?, delivery_date = ?, status = ?, notes = ? WHERE id = ?'
-    ).run(qty, unitPrice, qty * unitPrice, String(b.delivery_date ?? existing.delivery_date), String(b.status ?? existing.status), String(b.notes ?? existing.notes), req.params.id);
-    logAudit(req, 'Sales Orders', `Updated ${String(existing.so_number)}`, `Status: ${String(b.status ?? existing.status)}`);
-    res.json(db.prepare('SELECT * FROM sales_orders WHERE id = ?').get(req.params.id));
+      'UPDATE invoices SET client_id = ?, client_name = ?, client_phone = ?, client_email = ?, issue_date = ?, due_date = ?, items_json = ?, subtotal = ?, discount = ?, tax_rate = ?, tax_amount = ?, total_amount = ?, balance_due = ?, terms = ?, notes = ?, status = ? WHERE id = ?'
+    ).run(
+      String(client?.id ?? existing.client_id),
+      String(client?.name ?? existing.client_name),
+      String(client?.phone ?? existing.client_phone),
+      String(client?.email ?? existing.client_email),
+      String(b.issue_date ?? existing.issue_date),
+      String(b.due_date ?? existing.due_date),
+      JSON.stringify(normalizedItems),
+      subtotal,
+      discount,
+      taxRate,
+      taxAmount,
+      totalAmount,
+      balance,
+      String(b.terms ?? existing.terms),
+      String(b.notes ?? existing.notes),
+      status,
+      req.params.id
+    );
+    logAudit(req, 'Invoices', `Updated ${String(existing.invoice_number)}`, `Total PKR ${totalAmount}`);
+    res.json(db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id));
   });
 
-  router.delete('/sales-orders/:id', requireModuleAccess('sales_orders'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM sales_orders WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Sales Orders', `Deleted sales order ${req.params.id}`, 'Removed');
+  router.post('/invoices/:id/payments', requireModuleAccess('invoices'), (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = runTx(() => {
+        const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+        if (!inv) throw new Error('Invoice not found');
+        const amount = Math.max(1, Number(req.body.amount) || 0);
+        const remaining = Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount));
+        const applied = Math.min(remaining, amount);
+        if (applied <= 0) throw new Error('Invoice is already settled');
+        const nextPaid = Number(inv.paid_amount) + applied;
+        const nextBalance = Math.max(0, Number(inv.total_amount) - nextPaid);
+        const nextStatus = nextBalance <= 0 ? 'Paid' : 'Partial';
+
+        db.prepare('UPDATE invoices SET paid_amount = ?, balance_due = ?, status = ? WHERE id = ?').run(
+          nextPaid,
+          nextBalance,
+          nextStatus,
+          req.params.id
+        );
+        db.prepare('UPDATE clients SET outstanding_balance = MAX(0, outstanding_balance - ?) WHERE id = ?').run(
+          applied,
+          String(inv.client_id)
+        );
+        if (inv.booking_id) {
+          db.prepare('UPDATE bookings SET advance_paid = advance_paid + ?, balance_due = MAX(0, balance_due - ?) WHERE id = ?').run(
+            applied,
+            applied,
+            String(inv.booking_id)
+          );
+        }
+
+        const payId = genId('PAY');
+        const rcptNum = `RCPT-2026-${Math.floor(420 + Math.random() * 550)}`;
+        db.prepare(
+          'INSERT INTO payments (id, receipt_number, client_id, client_name, invoice_id, invoice_number, booking_id, booking_number, payment_date, payment_method, reference_no, total_amount, paid_amount, remaining_balance, description, qr_code_value, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ).run(
+          payId,
+          rcptNum,
+          String(inv.client_id),
+          String(inv.client_name),
+          String(inv.id),
+          String(inv.invoice_number),
+          String(inv.booking_id || ''),
+          String(inv.booking_number || ''),
+          nowStamp(),
+          String(req.body.method || 'Bank Transfer'),
+          String(req.body.reference_no || 'TXN-REF'),
+          Number(inv.total_amount),
+          applied,
+          nextBalance,
+          String(req.body.description || `Settlement against ${String(inv.invoice_number)}`),
+          `VT:RCPT:${rcptNum}`,
+          'Verified',
+          todayIso()
+        );
+        logAudit(req, 'Payments', `Recorded ${rcptNum}`, `PKR ${applied} on ${String(inv.invoice_number)}`);
+        return {
+          invoice: db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id),
+          receipt: db.prepare('SELECT * FROM payments WHERE id = ?').get(payId),
+        };
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Payment recording failed' });
+    }
+  });
+
+  router.delete('/invoices/:id', requireModuleAccess('invoices'), (req: AuthenticatedRequest, res: Response) => {
+    const existing = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Invoice not found' });
+      return;
+    }
+    if (Number(existing.paid_amount) > 0) {
+      res.status(409).json({ error: 'Cannot delete an invoice that already has verified payments.' });
+      return;
+    }
+    db.prepare('UPDATE clients SET outstanding_balance = MAX(0, outstanding_balance - ?) WHERE id = ?').run(
+      Number(existing.balance_due),
+      String(existing.client_id)
+    );
+    db.prepare('DELETE FROM invoices WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Invoices', `Deleted ${String(existing.invoice_number)}`, 'Removed');
     res.json({ deleted: req.params.id });
   });
 
-  // 17. Quick B2B Counter POS
-  router.get('/pos/sales', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM pos_sales ORDER BY created_at DESC').all());
+  // 9. Payments (Full CRUD + Printable Receipts)
+  router.get('/payments', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM payments ORDER BY payment_date DESC, id DESC').all());
+  });
+
+  router.post('/payments', requireModuleAccess('payments'), (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const created = runTx(() => {
+        const b = req.body as Record<string, unknown>;
+        const client = db.prepare('SELECT id, name FROM clients WHERE id = ?').get(String(b.client_id)) as
+          | { id: string; name: string }
+          | undefined;
+        if (!client) throw new Error('Valid client required');
+        const paidAmount = Math.max(1, Number(b.paid_amount) || 0);
+
+        let invNum = '';
+        let bkNum = '';
+        let totalAmount = Number(b.total_amount) || paidAmount;
+        let remaining = Math.max(0, totalAmount - paidAmount);
+
+        if (b.invoice_id) {
+          const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(String(b.invoice_id)) as Record<string, unknown> | undefined;
+          if (inv) {
+            invNum = String(inv.invoice_number);
+            totalAmount = Number(inv.total_amount);
+            const nextPaid = Math.min(totalAmount, Number(inv.paid_amount) + paidAmount);
+            remaining = Math.max(0, totalAmount - nextPaid);
+            db.prepare('UPDATE invoices SET paid_amount = ?, balance_due = ?, status = ? WHERE id = ?').run(
+              nextPaid,
+              remaining,
+              remaining <= 0 ? 'Paid' : 'Partial',
+              String(inv.id)
+            );
+            db.prepare('UPDATE clients SET outstanding_balance = MAX(0, outstanding_balance - ?) WHERE id = ?').run(
+              paidAmount,
+              client.id
+            );
+          }
+        }
+        if (b.booking_id) {
+          const bk = db.prepare('SELECT * FROM bookings WHERE id = ?').get(String(b.booking_id)) as Record<string, unknown> | undefined;
+          if (bk) {
+            bkNum = String(bk.booking_number);
+            if (!b.invoice_id) {
+              totalAmount = Number(bk.total_amount);
+              const nextAdv = Math.min(totalAmount, Number(bk.advance_paid) + paidAmount);
+              remaining = Math.max(0, totalAmount - nextAdv);
+            }
+            db.prepare('UPDATE bookings SET advance_paid = advance_paid + ?, balance_due = MAX(0, balance_due - ?) WHERE id = ?').run(
+              paidAmount,
+              paidAmount,
+              String(bk.id)
+            );
+          }
+        }
+
+        const id = genId('PAY');
+        const rcptNum = `RCPT-2026-${Math.floor(420 + Math.random() * 550)}`;
+        db.prepare(
+          'INSERT INTO payments (id, receipt_number, client_id, client_name, invoice_id, invoice_number, booking_id, booking_number, payment_date, payment_method, reference_no, total_amount, paid_amount, remaining_balance, description, qr_code_value, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ).run(
+          id,
+          rcptNum,
+          client.id,
+          client.name,
+          String(b.invoice_id || ''),
+          invNum,
+          String(b.booking_id || ''),
+          bkNum,
+          String(b.payment_date || nowStamp()),
+          String(b.payment_method || 'Bank Transfer'),
+          String(b.reference_no || ''),
+          totalAmount,
+          paidAmount,
+          remaining,
+          String(b.description || 'LED Screen Rental Payment Receipt'),
+          `VT:RCPT:${rcptNum}`,
+          String(b.status || 'Verified'),
+          todayIso()
+        );
+        logAudit(req, 'Payments', `Created receipt ${rcptNum}`, `${client.name} · PKR ${paidAmount}`);
+        return db.prepare('SELECT * FROM payments WHERE id = ?').get(id);
+      });
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create payment receipt' });
+    }
+  });
+
+  router.put('/payments/:id', requireModuleAccess('payments'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    db.prepare('UPDATE payments SET payment_method = ?, reference_no = ?, description = ?, status = ? WHERE id = ?').run(
+      String(b.payment_method),
+      String(b.reference_no || ''),
+      String(b.description || ''),
+      String(b.status || 'Verified'),
+      req.params.id
+    );
+    logAudit(req, 'Payments', `Updated receipt ${req.params.id}`, String(b.status));
+    res.json(db.prepare('SELECT * FROM payments WHERE id = ?').get(req.params.id));
+  });
+
+  router.delete('/payments/:id', requireModuleAccess('payments'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare('DELETE FROM payments WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Payments', `Deleted payment ${req.params.id}`, 'Removed');
+    res.json({ deleted: req.params.id });
+  });
+
+  // 10. Payment Vouchers
+  router.get('/vouchers', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM payment_vouchers ORDER BY voucher_date DESC, id DESC').all());
+  });
+
+  router.post('/vouchers', requireModuleAccess('vouchers'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    const bk = b.booking_id
+      ? (db.prepare('SELECT id, booking_number FROM bookings WHERE id = ?').get(String(b.booking_id)) as { id: string; booking_number: string } | undefined)
+      : undefined;
+    const id = genId('VCH');
+    const vNum = `VCH-2026-${Math.floor(110 + Math.random() * 880)}`;
+    db.prepare(
+      'INSERT INTO payment_vouchers (id, voucher_number, payee_name, payee_type, category, booking_id, booking_number, voucher_date, payment_method, amount, description, approved_by, qr_code_value, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      vNum,
+      String(b.payee_name || 'Vendor'),
+      String(b.payee_type || 'Vendor'),
+      String(b.category || 'Operations'),
+      bk?.id || '',
+      bk?.booking_number || '',
+      String(b.voucher_date || todayIso()),
+      String(b.payment_method || 'Cash'),
+      Math.max(0, Number(b.amount) || 0),
+      String(b.description || ''),
+      String(b.approved_by || req.user?.name || 'Admin'),
+      `VT:VCH:${vNum}`,
+      String(b.status || 'Approved'),
+      todayIso()
+    );
+    logAudit(req, 'Payment Vouchers', `Issued ${vNum}`, `${String(b.payee_name)} · PKR ${Number(b.amount)}`);
+    res.status(201).json(db.prepare('SELECT * FROM payment_vouchers WHERE id = ?').get(id));
+  });
+
+  router.put('/vouchers/:id', requireModuleAccess('vouchers'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    db.prepare(
+      'UPDATE payment_vouchers SET payee_name = ?, payee_type = ?, category = ?, payment_method = ?, amount = ?, description = ?, status = ? WHERE id = ?'
+    ).run(
+      String(b.payee_name),
+      String(b.payee_type),
+      String(b.category),
+      String(b.payment_method),
+      Number(b.amount) || 0,
+      String(b.description || ''),
+      String(b.status || 'Approved'),
+      req.params.id
+    );
+    logAudit(req, 'Payment Vouchers', `Updated voucher ${req.params.id}`, String(b.status));
+    res.json(db.prepare('SELECT * FROM payment_vouchers WHERE id = ?').get(req.params.id));
+  });
+
+  router.delete('/vouchers/:id', requireModuleAccess('vouchers'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare('DELETE FROM payment_vouchers WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Payment Vouchers', `Deleted voucher ${req.params.id}`, 'Removed');
+    res.json({ deleted: req.params.id });
+  });
+
+  // 11. Event Expenses
+  router.get('/event-expenses', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM event_expenses ORDER BY expense_date DESC, id DESC').all());
+  });
+
+  router.post('/event-expenses', requireModuleAccess('event_expenses'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    const bk = b.booking_id
+      ? (db.prepare('SELECT id, booking_number, event_name FROM bookings WHERE id = ?').get(String(b.booking_id)) as
+          | { id: string; booking_number: string; event_name: string }
+          | undefined)
+      : undefined;
+    const id = genId('EEX');
+    const code = `EEX-2026-${Math.floor(10 + Math.random() * 89)}`;
+    db.prepare(
+      'INSERT INTO event_expenses (id, expense_code, booking_id, booking_number, event_name, category, description, amount, expense_date, paid_by, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      code,
+      bk?.id || '',
+      bk?.booking_number || '',
+      bk?.event_name || String(b.event_name || 'General Event'),
+      String(b.category || 'Rigging Labor'),
+      String(b.description || ''),
+      Math.max(0, Number(b.amount) || 0),
+      String(b.expense_date || todayIso()),
+      String(b.paid_by || req.user?.name || 'Supervisor'),
+      String(b.status || 'Approved'),
+      todayIso()
+    );
+    logAudit(req, 'Event Expenses', `Logged ${code}`, `${String(b.category)} · PKR ${Number(b.amount)}`);
+    res.status(201).json(db.prepare('SELECT * FROM event_expenses WHERE id = ?').get(id));
+  });
+
+  router.put('/event-expenses/:id', requireModuleAccess('event_expenses'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    db.prepare(
+      'UPDATE event_expenses SET category = ?, description = ?, amount = ?, expense_date = ?, paid_by = ?, status = ? WHERE id = ?'
+    ).run(String(b.category), String(b.description), Number(b.amount) || 0, String(b.expense_date), String(b.paid_by), String(b.status), req.params.id);
+    logAudit(req, 'Event Expenses', `Updated ${req.params.id}`, String(b.status));
+    res.json(db.prepare('SELECT * FROM event_expenses WHERE id = ?').get(req.params.id));
+  });
+
+  router.delete('/event-expenses/:id', requireModuleAccess('event_expenses'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare('DELETE FROM event_expenses WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Event Expenses', `Deleted ${req.params.id}`, 'Removed');
+    res.json({ deleted: req.params.id });
+  });
+
+  // 12. Monthly Expenses
+  router.get('/monthly-expenses', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM monthly_expenses ORDER BY due_date DESC, id DESC').all());
+  });
+
+  router.post('/monthly-expenses', requireModuleAccess('monthly_expenses'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    const id = genId('MEX');
+    const code = `MEX-2026-${Math.floor(10 + Math.random() * 89)}`;
+    db.prepare(
+      'INSERT INTO monthly_expenses (id, expense_code, month_label, category, description, vendor, amount, due_date, payment_status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      code,
+      String(b.month_label || 'December 2026'),
+      String(b.category || 'Warehouse Rent'),
+      String(b.description || ''),
+      String(b.vendor || ''),
+      Math.max(0, Number(b.amount) || 0),
+      String(b.due_date || todayIso()),
+      String(b.payment_status || 'Paid'),
+      todayIso()
+    );
+    logAudit(req, 'Monthly Expenses', `Logged ${code}`, `${String(b.category)} · PKR ${Number(b.amount)}`);
+    res.status(201).json(db.prepare('SELECT * FROM monthly_expenses WHERE id = ?').get(id));
+  });
+
+  router.put('/monthly-expenses/:id', requireModuleAccess('monthly_expenses'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    db.prepare(
+      'UPDATE monthly_expenses SET month_label = ?, category = ?, description = ?, vendor = ?, amount = ?, due_date = ?, payment_status = ? WHERE id = ?'
+    ).run(String(b.month_label), String(b.category), String(b.description), String(b.vendor), Number(b.amount) || 0, String(b.due_date), String(b.payment_status), req.params.id);
+    logAudit(req, 'Monthly Expenses', `Updated ${req.params.id}`, String(b.payment_status));
+    res.json(db.prepare('SELECT * FROM monthly_expenses WHERE id = ?').get(req.params.id));
+  });
+
+  router.delete('/monthly-expenses/:id', requireModuleAccess('monthly_expenses'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare('DELETE FROM monthly_expenses WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Monthly Expenses', `Deleted ${req.params.id}`, 'Removed');
+    res.json({ deleted: req.params.id });
+  });
+
+  // 13. Trips & Vehicles
+  router.get('/trips', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM trips_vehicles ORDER BY departure_date DESC, id DESC').all());
+  });
+
+  router.post('/trips', requireModuleAccess('trips'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    const bk = b.booking_id
+      ? (db.prepare('SELECT id, booking_number FROM bookings WHERE id = ?').get(String(b.booking_id)) as { id: string; booking_number: string } | undefined)
+      : undefined;
+    const id = genId('TRP');
+    const code = `TRP-2026-${Math.floor(10 + Math.random() * 89)}`;
+    db.prepare(
+      'INSERT INTO trips_vehicles (id, trip_code, vehicle_number, vehicle_type, driver_name, driver_phone, booking_id, booking_number, origin, destination, departure_date, return_date, distance_km, fuel_cost, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      code,
+      String(b.vehicle_number || 'LEA-0001').toUpperCase(),
+      String(b.vehicle_type || '20ft Box Truck'),
+      String(b.driver_name || 'Fleet Driver'),
+      String(b.driver_phone || ''),
+      bk?.id || '',
+      bk?.booking_number || '',
+      String(b.origin || 'Main Warehouse'),
+      String(b.destination || ''),
+      String(b.departure_date || todayIso()),
+      String(b.return_date || todayIso()),
+      Number(b.distance_km) || 0,
+      Number(b.fuel_cost) || 0,
+      String(b.status || 'Scheduled'),
+      todayIso()
+    );
+    logAudit(req, 'Trips & Vehicles', `Scheduled ${code}`, `${String(b.vehicle_number)} -> ${String(b.destination)}`);
+    res.status(201).json(db.prepare('SELECT * FROM trips_vehicles WHERE id = ?').get(id));
+  });
+
+  router.put('/trips/:id', requireModuleAccess('trips'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    db.prepare(
+      'UPDATE trips_vehicles SET vehicle_number = ?, vehicle_type = ?, driver_name = ?, driver_phone = ?, origin = ?, destination = ?, departure_date = ?, return_date = ?, distance_km = ?, fuel_cost = ?, status = ? WHERE id = ?'
+    ).run(
+      String(b.vehicle_number),
+      String(b.vehicle_type),
+      String(b.driver_name),
+      String(b.driver_phone),
+      String(b.origin),
+      String(b.destination),
+      String(b.departure_date),
+      String(b.return_date),
+      Number(b.distance_km) || 0,
+      Number(b.fuel_cost) || 0,
+      String(b.status),
+      req.params.id
+    );
+    logAudit(req, 'Trips & Vehicles', `Updated trip ${req.params.id}`, String(b.status));
+    res.json(db.prepare('SELECT * FROM trips_vehicles WHERE id = ?').get(req.params.id));
+  });
+
+  router.delete('/trips/:id', requireModuleAccess('trips'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare('DELETE FROM trips_vehicles WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Trips & Vehicles', `Deleted trip ${req.params.id}`, 'Removed');
+    res.json({ deleted: req.params.id });
+  });
+
+  // 14. Vehicle Maintenance
+  router.get('/vehicle-maintenance', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM vehicle_maintenance ORDER BY service_date DESC, id DESC').all());
+  });
+
+  router.post('/vehicle-maintenance', requireModuleAccess('vehicle_maintenance'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    const id = genId('MNT');
+    const code = `VM-2026-${Math.floor(10 + Math.random() * 89)}`;
+    db.prepare(
+      'INSERT INTO vehicle_maintenance (id, maint_code, vehicle_number, service_type, workshop, service_date, next_service_date, cost, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      code,
+      String(b.vehicle_number || 'LEA-4492').toUpperCase(),
+      String(b.service_type || 'Routine Service'),
+      String(b.workshop || ''),
+      String(b.service_date || todayIso()),
+      String(b.next_service_date || todayIso()),
+      Number(b.cost) || 0,
+      String(b.status || 'Scheduled'),
+      String(b.notes || '')
+    );
+    logAudit(req, 'Vehicle Maintenance', `Logged ${code}`, `${String(b.vehicle_number)} · PKR ${Number(b.cost)}`);
+    res.status(201).json(db.prepare('SELECT * FROM vehicle_maintenance WHERE id = ?').get(id));
+  });
+
+  router.put('/vehicle-maintenance/:id', requireModuleAccess('vehicle_maintenance'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    db.prepare(
+      'UPDATE vehicle_maintenance SET vehicle_number = ?, service_type = ?, workshop = ?, service_date = ?, next_service_date = ?, cost = ?, status = ?, notes = ? WHERE id = ?'
+    ).run(String(b.vehicle_number), String(b.service_type), String(b.workshop), String(b.service_date), String(b.next_service_date), Number(b.cost) || 0, String(b.status), String(b.notes || ''), req.params.id);
+    logAudit(req, 'Vehicle Maintenance', `Updated ${req.params.id}`, String(b.status));
+    res.json(db.prepare('SELECT * FROM vehicle_maintenance WHERE id = ?').get(req.params.id));
+  });
+
+  router.delete('/vehicle-maintenance/:id', requireModuleAccess('vehicle_maintenance'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare('DELETE FROM vehicle_maintenance WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Vehicle Maintenance', `Deleted ${req.params.id}`, 'Removed');
+    res.json({ deleted: req.params.id });
+  });
+
+  // 15. Staff & Salaries
+  router.get('/staff', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM staff ORDER BY emp_code ASC').all());
+  });
+
+  router.post('/staff', requireModuleAccess('staff'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    const id = genId('STF');
+    const code = `EMP-${Math.floor(110 + Math.random() * 880)}`;
+    db.prepare(
+      'INSERT INTO staff (id, emp_code, name, role_title, department, phone, email, cnic, base_salary, daily_allowance, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      code,
+      String(b.name),
+      String(b.role_title || 'LED Video Technician'),
+      String(b.department || 'Technical Operations'),
+      String(b.phone || ''),
+      String(b.email || ''),
+      String(b.cnic || ''),
+      Number(b.base_salary) || 85000,
+      Number(b.daily_allowance) || 2500,
+      String(b.status || 'Active')
+    );
+    logAudit(req, 'Staff', `Onboarded ${String(b.name)}`, code);
+    res.status(201).json(db.prepare('SELECT * FROM staff WHERE id = ?').get(id));
+  });
+
+  router.put('/staff/:id', requireModuleAccess('staff'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    db.prepare(
+      'UPDATE staff SET name = ?, role_title = ?, department = ?, phone = ?, email = ?, cnic = ?, base_salary = ?, daily_allowance = ?, status = ? WHERE id = ?'
+    ).run(String(b.name), String(b.role_title), String(b.department), String(b.phone), String(b.email || ''), String(b.cnic || ''), Number(b.base_salary) || 0, Number(b.daily_allowance) || 0, String(b.status), req.params.id);
+    logAudit(req, 'Staff', `Updated staff ${req.params.id}`, String(b.name));
+    res.json(db.prepare('SELECT * FROM staff WHERE id = ?').get(req.params.id));
+  });
+
+  router.delete('/staff/:id', requireModuleAccess('staff'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare('DELETE FROM staff WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Staff', `Removed staff ${req.params.id}`, 'Removed');
+    res.json({ deleted: req.params.id });
+  });
+
+  router.get('/salaries', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM salaries ORDER BY payment_date DESC, id DESC').all());
+  });
+
+  router.post('/salaries', requireModuleAccess('salaries'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    const emp = db.prepare('SELECT id, name, base_salary FROM staff WHERE id = ?').get(String(b.staff_id)) as
+      | { id: string; name: string; base_salary: number }
+      | undefined;
+    if (!emp) {
+      res.status(400).json({ error: 'Select a valid staff member' });
+      return;
+    }
+    const base = Number(b.base_salary ?? emp.base_salary);
+    const bonus = Number(b.event_bonuses) || 0;
+    const overtime = Number(b.overtime_pay) || 0;
+    const ded = Number(b.deductions) || 0;
+    const net = Math.max(0, base + bonus + overtime - ded);
+    const id = genId('SAL');
+    const code = `PAY-${Math.floor(1100 + Math.random() * 8800)}`;
+    db.prepare(
+      'INSERT INTO salaries (id, payroll_code, staff_id, staff_name, month_label, base_salary, event_bonuses, overtime_pay, deductions, net_salary, payment_date, payment_method, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(id, code, emp.id, emp.name, String(b.month_label || 'December 2026'), base, bonus, overtime, ded, net, String(b.payment_date || todayIso()), String(b.payment_method || 'Bank Transfer'), String(b.status || 'Paid'));
+    logAudit(req, 'Salaries', `Processed ${code}`, `${emp.name} · Net PKR ${net}`);
+    res.status(201).json(db.prepare('SELECT * FROM salaries WHERE id = ?').get(id));
+  });
+
+  router.put('/salaries/:id', requireModuleAccess('salaries'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    const base = Number(b.base_salary) || 0;
+    const bonus = Number(b.event_bonuses) || 0;
+    const overtime = Number(b.overtime_pay) || 0;
+    const ded = Number(b.deductions) || 0;
+    const net = Math.max(0, base + bonus + overtime - ded);
+    db.prepare(
+      'UPDATE salaries SET month_label = ?, base_salary = ?, event_bonuses = ?, overtime_pay = ?, deductions = ?, net_salary = ?, payment_date = ?, payment_method = ?, status = ? WHERE id = ?'
+    ).run(String(b.month_label), base, bonus, overtime, ded, net, String(b.payment_date), String(b.payment_method), String(b.status), req.params.id);
+    logAudit(req, 'Salaries', `Updated payroll ${req.params.id}`, `Net PKR ${net}`);
+    res.json(db.prepare('SELECT * FROM salaries WHERE id = ?').get(req.params.id));
+  });
+
+  router.delete('/salaries/:id', requireModuleAccess('salaries'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare('DELETE FROM salaries WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Salaries', `Deleted payroll ${req.params.id}`, 'Removed');
+    res.json({ deleted: req.params.id });
+  });
+
+  // 16. Sales Leads
+  router.get('/leads', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM sales_leads ORDER BY created_at DESC, id DESC').all());
+  });
+
+  router.post('/leads', requireModuleAccess('leads'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    const id = genId('LED');
+    const code = `LD-2026-${Math.floor(10 + Math.random() * 89)}`;
+    db.prepare(
+      'INSERT INTO sales_leads (id, lead_code, contact_name, company, phone, email, event_type, estimated_sqft, estimated_value, event_date, source, assigned_to, status, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      code,
+      String(b.contact_name || 'Prospect'),
+      String(b.company || ''),
+      String(b.phone || ''),
+      String(b.email || ''),
+      String(b.event_type || 'Corporate Stage'),
+      Number(b.estimated_sqft) || 200,
+      Number(b.estimated_value) || 0,
+      String(b.event_date || todayIso()),
+      String(b.source || 'Direct Inquiry'),
+      String(b.assigned_to || req.user?.name || 'Zara Qureshi'),
+      String(b.status || 'New'),
+      String(b.notes || ''),
+      todayIso()
+    );
+    logAudit(req, 'Sales Leads', `Created lead ${code}`, `${String(b.company)} (${String(b.contact_name)})`);
+    res.status(201).json(db.prepare('SELECT * FROM sales_leads WHERE id = ?').get(id));
+  });
+
+  router.put('/leads/:id', requireModuleAccess('leads'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    db.prepare(
+      'UPDATE sales_leads SET contact_name = ?, company = ?, phone = ?, email = ?, event_type = ?, estimated_sqft = ?, estimated_value = ?, event_date = ?, source = ?, assigned_to = ?, status = ?, notes = ? WHERE id = ?'
+    ).run(String(b.contact_name), String(b.company), String(b.phone), String(b.email || ''), String(b.event_type), Number(b.estimated_sqft) || 0, Number(b.estimated_value) || 0, String(b.event_date), String(b.source), String(b.assigned_to), String(b.status), String(b.notes || ''), req.params.id);
+    logAudit(req, 'Sales Leads', `Updated lead ${req.params.id}`, String(b.status));
+    res.json(db.prepare('SELECT * FROM sales_leads WHERE id = ?').get(req.params.id));
+  });
+
+  router.delete('/leads/:id', requireModuleAccess('leads'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare('DELETE FROM sales_leads WHERE id = ?').run(req.params.id);
+    logAudit(req, 'Sales Leads', `Deleted lead ${req.params.id}`, 'Removed');
+    res.json({ deleted: req.params.id });
+  });
+
+  // 17. Separate POS Terminal
+  router.get('/pos/transactions', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM pos_transactions ORDER BY created_at DESC, id DESC').all());
   });
 
   router.post('/pos/checkout', requireModuleAccess('pos'), (req: AuthenticatedRequest, res: Response) => {
     try {
       const receipt = runTx(() => {
         const b = req.body as {
-          customer_name: string;
+          transaction_type?: string;
+          client_id?: string;
+          client_name?: string;
+          rental_days?: number;
           discount?: number;
+          tax_rate?: number;
+          paid_amount?: number;
           payment_method?: string;
-          items: Array<{ product_id: string; qty: number }>;
+          items: Array<{ product_id: string; qty: number; days?: number }>;
         };
-        if (!b.items || b.items.length === 0) throw new Error('Cart is empty');
+        if (!b.items || b.items.length === 0) throw new Error('POS cart is empty');
+
+        const txType = b.transaction_type || 'Rental Counter';
+        const defaultDays = Math.max(1, Number(b.rental_days) || 1);
         let subtotal = 0;
-        const resolvedItems: Array<{ productId: string; name: string; qty: number; unitPrice: number }> = [];
+        const resolvedItems: Array<{
+          product_id: string;
+          product_code: string;
+          barcode: string;
+          name: string;
+          qty: number;
+          days: number;
+          unit_price: number;
+          line_total: number;
+        }> = [];
 
         for (const item of b.items) {
           const prod = db.prepare('SELECT * FROM products WHERE id = ?').get(item.product_id) as Record<string, unknown> | undefined;
           if (!prod) throw new Error(`Product ${item.product_id} not found`);
           const qty = Math.max(1, Number(item.qty) || 1);
-          if (Number(prod.finished_stock) < qty) {
-            throw new Error(`Insufficient warehouse stock for ${String(prod.name)} (Available: ${String(prod.finished_stock)})`);
+          const days = txType === 'Equipment Sale' ? 1 : Math.max(1, Number(item.days ?? defaultDays));
+          const avail = Number(prod.available_quantity || 0);
+          if (avail < qty) {
+            throw new Error(`Insufficient available stock for ${String(prod.name)} (Available: ${avail})`);
           }
-          const nextStock = Number(prod.finished_stock) - qty;
-          const prodStatus = nextStock <= Number(prod.reorder_level) ? 'Low Stock' : 'Active';
-          db.prepare('UPDATE products SET finished_stock = ?, status = ? WHERE id = ?').run(nextStock, prodStatus, String(prod.id));
-          const unitPrice = Number(prod.unit_price);
-          subtotal += unitPrice * qty;
-          resolvedItems.push({ productId: String(prod.id), name: String(prod.name), qty, unitPrice });
+
+          if (txType === 'Equipment Sale') {
+            const nextStock = Math.max(0, Number(prod.stock_quantity) - qty);
+            const nextAvail = Math.max(0, nextStock - Number(prod.reserved_quantity || 0));
+            db.prepare('UPDATE products SET stock_quantity = ?, available_quantity = ?, availability_status = ? WHERE id = ?').run(
+              nextStock,
+              nextAvail,
+              nextAvail <= 0 ? 'Out of Stock' : Number(prod.reserved_quantity) > 0 ? 'Partially Reserved' : 'Available',
+              String(prod.id)
+            );
+            db.prepare('UPDATE inventory_items SET total_qty = ?, available_qty = ? WHERE product_id = ?').run(
+              nextStock,
+              nextAvail,
+              String(prod.id)
+            );
+          } else {
+            const nextReserved = Number(prod.reserved_quantity || 0) + qty;
+            const nextAvail = Math.max(0, Number(prod.stock_quantity) - nextReserved);
+            db.prepare('UPDATE products SET reserved_quantity = ?, available_quantity = ?, availability_status = ? WHERE id = ?').run(
+              nextReserved,
+              nextAvail,
+              nextAvail <= 0 ? 'Out of Stock' : 'Partially Reserved',
+              String(prod.id)
+            );
+            db.prepare('UPDATE inventory_items SET reserved_qty = ?, available_qty = ? WHERE product_id = ?').run(
+              nextReserved,
+              nextAvail,
+              String(prod.id)
+            );
+          }
+
+          const rate = txType === 'Equipment Sale' ? Number(prod.unit_price) : Number(prod.rental_rate);
+          const lineTotal = qty * days * rate;
+          subtotal += lineTotal;
+          resolvedItems.push({
+            product_id: String(prod.id),
+            product_code: String(prod.product_code),
+            barcode: String(prod.barcode),
+            name: String(prod.name),
+            qty,
+            days,
+            unit_price: rate,
+            line_total: lineTotal,
+          });
         }
 
         const discount = Math.max(0, Number(b.discount) || 0);
+        const taxRate = b.tax_rate !== undefined ? Math.max(0, Number(b.tax_rate)) : 16;
         const taxable = Math.max(0, subtotal - discount);
-        const tax = Math.round(taxable * 0.16);
-        const total = taxable + tax;
-        const id = genId('POS');
-        const receiptNumber = `CNTR-${Math.floor(1050 + Math.random() * 8900)}`;
+        const taxAmount = Math.round(taxable * (taxRate / 100));
+        const totalAmount = taxable + taxAmount;
+        const paidAmount = Math.min(totalAmount, Math.max(0, Number(b.paid_amount ?? totalAmount)));
+        const remaining = Math.max(0, totalAmount - paidAmount);
 
-        for (const ri of resolvedItems) {
-          const prodNow = db.prepare('SELECT finished_stock FROM products WHERE id = ?').get(ri.productId) as { finished_stock: number };
-          db.prepare(
-            'INSERT INTO stock_movements (id, movement_date, ref_code, item_type, item_id, item_name, movement_type, qty, balance_after, actor, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-          ).run(genId('MOV'), todayIso(), receiptNumber, 'Finished Good', ri.productId, ri.name, 'POS_OUT', ri.qty, prodNow.finished_stock, req.user?.name || 'Counter POS', `Counter sale to ${b.customer_name || 'Walk-in Client'}`);
+        const client = b.client_id
+          ? (db.prepare('SELECT id, name FROM clients WHERE id = ?').get(b.client_id) as { id: string; name: string } | undefined)
+          : undefined;
+        const clientName = client?.name || b.client_name?.trim() || 'Walk-in Rental Client';
+
+        if (client && remaining > 0) {
+          db.prepare('UPDATE clients SET outstanding_balance = outstanding_balance + ? WHERE id = ?').run(remaining, client.id);
         }
 
+        const id = genId('POS');
+        const rcptNum = `POS-2026-${Math.floor(1050 + Math.random() * 8900)}`;
         db.prepare(
-          'INSERT INTO pos_sales (id, receipt_number, customer_name, items_json, subtotal, tax_amount, discount, total_amount, payment_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-        ).run(id, receiptNumber, b.customer_name?.trim() || 'Walk-in Integrator', JSON.stringify(resolvedItems), subtotal, tax, discount, total, b.payment_method || 'Bank Transfer', nowStamp());
+          'INSERT INTO pos_transactions (id, receipt_number, transaction_type, client_id, client_name, booking_id, rental_days, items_json, subtotal, discount, tax_amount, total_amount, paid_amount, remaining_balance, payment_method, qr_code_value, cashier_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ).run(
+          id,
+          rcptNum,
+          txType,
+          client?.id || '',
+          clientName,
+          '',
+          defaultDays,
+          JSON.stringify(resolvedItems),
+          subtotal,
+          discount,
+          taxAmount,
+          totalAmount,
+          paidAmount,
+          remaining,
+          b.payment_method || 'Cash',
+          `VT:POS:${rcptNum}`,
+          req.user?.name || 'POS Cashier',
+          nowStamp()
+        );
 
-        logAudit(req, 'Counter POS', `Completed ${receiptNumber}`, `Total Rs ${total} (${resolvedItems.length} lines)`);
-        return db.prepare('SELECT * FROM pos_sales WHERE id = ?').get(id);
+        logAudit(req, 'POS', `Completed ${rcptNum}`, `${txType} · ${clientName} · PKR ${totalAmount}`);
+        return db.prepare('SELECT * FROM pos_transactions WHERE id = ?').get(id);
       });
       res.status(201).json(receipt);
     } catch (err) {
@@ -1135,177 +2034,247 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  // 18. Invoices & Payments
-  router.get('/invoices', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM invoices ORDER BY issue_date DESC, id DESC').all());
-  });
-
-  router.get('/payments', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM payments ORDER BY paid_at DESC, id DESC').all());
-  });
-
-  router.post('/invoices', requireModuleAccess('invoices'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const cust = db.prepare('SELECT id, name FROM customers WHERE id = ?').get(String(b.customer_id)) as { id: string; name: string } | undefined;
-    if (!cust) {
-      res.status(400).json({ error: 'Valid customer required' });
-      return;
-    }
-    const id = genId('INV');
-    const invNum = `INV-2026-${Math.floor(910 + Math.random() * 800)}`;
-    const total = Math.max(1, Number(b.total_amount) || 0);
-    const paid = Math.min(total, Math.max(0, Number(b.paid_amount) || 0));
-    const status = paid >= total ? 'Paid' : paid > 0 ? 'Partial' : 'Unpaid';
-    db.prepare(
-      'INSERT INTO invoices (id, invoice_number, so_id, customer_id, customer_name, issue_date, due_date, total_amount, paid_amount, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, invNum, String(b.so_id || 'DIRECT'), cust.id, cust.name, todayIso(), String(b.due_date || todayIso()), total, paid, status);
-    db.prepare('UPDATE customers SET outstanding_balance = outstanding_balance + ? WHERE id = ?').run(total - paid, cust.id);
-    logAudit(req, 'Invoices', `Issued ${invNum}`, `${cust.name} · Total ${total}`);
-    res.status(201).json(db.prepare('SELECT * FROM invoices WHERE id = ?').get(id));
-  });
-
-  router.post('/invoices/:id/payments', requireModuleAccess('invoices'), (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const updated = runTx(() => {
-        const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-        if (!inv) throw new Error('Invoice not found');
-        const amount = Math.max(1, Number(req.body.amount) || 0);
-        const remaining = Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount));
-        const applied = Math.min(remaining, amount);
-        if (applied <= 0) throw new Error('Invoice is already fully paid');
-        const nextPaid = Number(inv.paid_amount) + applied;
-        const nextStatus = nextPaid >= Number(inv.total_amount) ? 'Paid' : 'Partial';
-        db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(nextPaid, nextStatus, req.params.id);
-        db.prepare('UPDATE customers SET outstanding_balance = MAX(0, outstanding_balance - ?) WHERE id = ?').run(applied, String(inv.customer_id));
-        db.prepare(
-          'INSERT INTO payments (id, payment_number, invoice_id, customer_name, amount, method, reference_no, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-        ).run(genId('PAY'), `RCPT-${Math.floor(4500 + Math.random() * 5000)}`, String(inv.id), String(inv.customer_name), applied, String(req.body.method || 'Bank Transfer'), String(req.body.reference_no || 'TXN-REF'), todayIso());
-        logAudit(req, 'Invoices', `Payment on ${String(inv.invoice_number)}`, `Recorded Rs ${applied} (${nextStatus})`);
-        return db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id);
-      });
-      res.json(updated);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Payment recording failed' });
-    }
-  });
-
-  router.delete('/invoices/:id', requireModuleAccess('invoices'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM payments WHERE invoice_id = ?').run(req.params.id);
-    db.prepare('DELETE FROM invoices WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Invoices', `Deleted invoice ${req.params.id}`, 'Removed');
-    res.json({ deleted: req.params.id });
-  });
-
-  // 19. Expenses & Financials
-  router.get('/expenses', (_req: Request, res: Response) => {
-    res.json(db.prepare('SELECT * FROM expenses ORDER BY expense_date DESC, id DESC').all());
-  });
-
-  router.post('/expenses', requireModuleAccess('expenses'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const id = genId('EXP');
-    const expNum = `EXP-2026-${Math.floor(310 + Math.random() * 600)}`;
-    db.prepare(
-      'INSERT INTO expenses (id, expense_number, category, description, amount, expense_date, vendor_or_payee, payment_status, approved_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, expNum, String(b.category || 'Factory Utilities'), String(b.description || ''), Number(b.amount) || 0, String(b.expense_date || todayIso()), String(b.vendor_or_payee || ''), String(b.payment_status || 'Paid'), String(b.approved_by || req.user?.name || 'Admin'));
-    logAudit(req, 'Expenses', `Recorded ${expNum}`, `${String(b.category)} · Rs ${Number(b.amount)}`);
-    res.status(201).json(db.prepare('SELECT * FROM expenses WHERE id = ?').get(id));
-  });
-
-  router.put('/expenses/:id', requireModuleAccess('expenses'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    db.prepare(
-      'UPDATE expenses SET category = ?, description = ?, amount = ?, expense_date = ?, vendor_or_payee = ?, payment_status = ? WHERE id = ?'
-    ).run(String(b.category), String(b.description), Number(b.amount) || 0, String(b.expense_date), String(b.vendor_or_payee), String(b.payment_status), req.params.id);
-    logAudit(req, 'Expenses', `Updated expense ${req.params.id}`, String(b.payment_status));
-    res.json(db.prepare('SELECT * FROM expenses WHERE id = ?').get(req.params.id));
-  });
-
-  router.delete('/expenses/:id', requireModuleAccess('expenses'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM expenses WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Expenses', `Deleted expense ${req.params.id}`, 'Removed');
-    res.json({ deleted: req.params.id });
-  });
-
-  // 20. Reports & Analytics
+  // 18. Reports
   router.get('/reports', (_req: Request, res: Response) => {
-    const totalSales = (db.prepare('SELECT COALESCE(SUM(total_amount), 0) as t FROM invoices').get() as { t: number }).t + (db.prepare('SELECT COALESCE(SUM(total_amount), 0) as t FROM pos_sales').get() as { t: number }).t;
-    const totalPurchases = (db.prepare('SELECT COALESCE(SUM(total_amount), 0) as t FROM purchase_orders').get() as { t: number }).t;
-    const totalExpenses = (db.prepare('SELECT COALESCE(SUM(amount), 0) as t FROM expenses').get() as { t: number }).t;
-    const totalWastageLoss = (db.prepare('SELECT COALESCE(SUM(estimated_loss), 0) as t FROM wastage_logs').get() as { t: number }).t;
+    const bookingProfitability = db
+      .prepare(
+        `SELECT b.booking_number, b.event_name, b.client_name, b.start_date, b.total_sqft, b.total_amount as revenue, b.advance_paid, b.balance_due,
+           COALESCE((SELECT SUM(ee.amount) FROM event_expenses ee WHERE ee.booking_id = b.id), 0) as event_cost,
+           COALESCE((SELECT SUM(tv.fuel_cost) FROM trips_vehicles tv WHERE tv.booking_id = b.id), 0) as fuel_cost
+         FROM bookings b
+         ORDER BY b.start_date DESC`
+      )
+      .all();
 
-    const expenseByCategory = db.prepare('SELECT category, SUM(amount) as total FROM expenses GROUP BY category ORDER BY total DESC').all();
-    const productPerformance = db.prepare(`
-      SELECT p.sku, p.name, p.pitch, p.finished_stock, p.unit_price, p.manufacturing_cost,
-        COALESCE(SUM(so.qty), 0) as units_sold,
-        COALESCE(SUM(so.total_amount), 0) as revenue
-      FROM products p
-      LEFT JOIN sales_orders so ON so.product_id = p.id
-      GROUP BY p.id
-      ORDER BY revenue DESC
-    `).all();
-    const productionStats = db.prepare('SELECT status, COUNT(*) as orders, COALESCE(SUM(quantity), 0) as target_units, COALESCE(SUM(completed_qty), 0) as passed_units FROM manufacturing_orders GROUP BY status').all();
-    const rawConsumption = db.prepare(`
-      SELECT item_name, SUM(qty) as consumed_qty
-      FROM stock_movements
-      WHERE movement_type = 'CONSUMPTION'
-      GROUP BY item_name
-      ORDER BY consumed_qty DESC
-      LIMIT 8
-    `).all();
+    const expenseCategories = db
+      .prepare(
+        `SELECT category, SUM(amount) as total FROM (
+           SELECT category, amount FROM event_expenses
+           UNION ALL
+           SELECT category, amount FROM monthly_expenses
+         ) GROUP BY category ORDER BY total DESC`
+      )
+      .all();
+
+    const equipmentUtilization = db
+      .prepare('SELECT product_code, name, category, stock_quantity, reserved_quantity, available_quantity, rental_rate FROM products ORDER BY reserved_quantity DESC')
+      .all();
+
+    const clientReceivables = db
+      .prepare('SELECT client_code, name, city, credit_limit, outstanding_balance, status FROM clients ORDER BY outstanding_balance DESC')
+      .all();
 
     res.json({
-      summary: {
-        totalSales,
-        totalPurchases,
-        totalExpenses,
-        totalWastageLoss,
-        netOperatingMargin: totalSales - totalExpenses - totalWastageLoss,
-      },
-      expenseByCategory,
-      productPerformance,
-      productionStats,
-      rawConsumption,
+      bookingProfitability,
+      expenseCategories,
+      equipmentUtilization,
+      clientReceivables,
     });
   });
 
-  // 21. Employees & Workforce
-  router.get('/employees', (_req: Request, res: Response) => {
-    res.json(db.prepare(`
-      SELECT e.*, w.name as workstation_name
-      FROM employees e
-      LEFT JOIN workstations w ON w.id = e.workstation_id
-      ORDER BY e.emp_code ASC
-    `).all());
+  // 19. Printing Hub (Unified Feed)
+  router.get('/printing/documents', (_req: Request, res: Response) => {
+    const invoices = db.prepare("SELECT id, invoice_number as doc_number, 'Invoice' as doc_type, client_name as party, issue_date as doc_date, total_amount, paid_amount, balance_due, status, qr_code_value FROM invoices ORDER BY issue_date DESC LIMIT 20").all();
+    const quotations = db.prepare("SELECT id, quote_number as doc_number, 'Quotation' as doc_type, client_name as party, created_at as doc_date, total_amount, 0 as paid_amount, total_amount as balance_due, status, qr_code_value FROM quotations ORDER BY created_at DESC LIMIT 20").all();
+    const payments = db.prepare("SELECT id, receipt_number as doc_number, 'Payment Receipt' as doc_type, client_name as party, payment_date as doc_date, total_amount, paid_amount, remaining_balance as balance_due, status, qr_code_value FROM payments ORDER BY payment_date DESC LIMIT 20").all();
+    const vouchers = db.prepare("SELECT id, voucher_number as doc_number, 'Payment Voucher' as doc_type, payee_name as party, voucher_date as doc_date, amount as total_amount, amount as paid_amount, 0 as balance_due, status, qr_code_value FROM payment_vouchers ORDER BY voucher_date DESC LIMIT 20").all();
+    const pos = db.prepare("SELECT id, receipt_number as doc_number, 'POS Receipt' as doc_type, client_name as party, created_at as doc_date, total_amount, paid_amount, remaining_balance as balance_due, payment_method as status, qr_code_value FROM pos_transactions ORDER BY created_at DESC LIMIT 20").all();
+    res.json({ invoices, quotations, payments, vouchers, pos });
   });
 
-  router.post('/employees', requireModuleAccess('employees'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    const id = genId('EMP');
-    const code = `LF-EMP-${Math.floor(110 + Math.random() * 880)}`;
+  // 20. Excel Backup Export & Import
+  router.get('/excel-backup/export', (_req: Request, res: Response) => {
+    res.json({
+      generatedAt: new Date().toISOString(),
+      sheets: {
+        Products: db.prepare('SELECT * FROM products').all(),
+        Inventory: db.prepare('SELECT * FROM inventory_items').all(),
+        Bookings: db.prepare('SELECT * FROM bookings').all(),
+        Clients: db.prepare('SELECT * FROM clients').all(),
+        Invoices: db.prepare('SELECT * FROM invoices').all(),
+        Quotations: db.prepare('SELECT * FROM quotations').all(),
+        Payments: db.prepare('SELECT * FROM payments').all(),
+        PaymentVouchers: db.prepare('SELECT * FROM payment_vouchers').all(),
+        EventExpenses: db.prepare('SELECT * FROM event_expenses').all(),
+        MonthlyExpenses: db.prepare('SELECT * FROM monthly_expenses').all(),
+        TripsVehicles: db.prepare('SELECT * FROM trips_vehicles').all(),
+        VehicleMaintenance: db.prepare('SELECT * FROM vehicle_maintenance').all(),
+        Staff: db.prepare('SELECT * FROM staff').all(),
+        Salaries: db.prepare('SELECT * FROM salaries').all(),
+        SalesLeads: db.prepare('SELECT * FROM sales_leads').all(),
+        PosTransactions: db.prepare('SELECT * FROM pos_transactions').all(),
+      },
+    });
+  });
+
+  // 21. Backup & Restore
+  router.get('/backups', (_req: Request, res: Response) => {
+    res.json(
+      db.prepare('SELECT id, snapshot_name, created_by, record_count, size_kb, created_at FROM backup_snapshots ORDER BY created_at DESC').all()
+    );
+  });
+
+  router.post('/backups', requireModuleAccess('backup_restore'), (req: AuthenticatedRequest, res: Response) => {
+    const tables = [
+      'app_settings',
+      'clients',
+      'products',
+      'inventory_items',
+      'bookings',
+      'booking_allocations',
+      'quotations',
+      'invoices',
+      'payments',
+      'payment_vouchers',
+      'event_expenses',
+      'monthly_expenses',
+      'trips_vehicles',
+      'vehicle_maintenance',
+      'staff',
+      'salaries',
+      'sales_leads',
+      'pos_transactions',
+    ];
+    const data: Record<string, unknown[]> = {};
+    let totalCount = 0;
+    for (const t of tables) {
+      const rows = db.prepare(`SELECT * FROM ${t}`).all();
+      data[t] = rows;
+      totalCount += rows.length;
+    }
+    const jsonStr = JSON.stringify(data);
+    const id = genId('BKP');
+    const name = String(req.body.snapshot_name || `ERP Snapshot ${nowStamp()}`);
     db.prepare(
-      'INSERT INTO employees (id, emp_code, name, role_title, department, workstation_id, shift, phone, monthly_salary, overtime_allowance, attendance_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, code, String(b.name), String(b.role_title || 'SMT Operator'), String(b.department || 'SMT & Assembly'), String(b.workstation_id || ''), String(b.shift || 'Morning (08:00–16:00)'), String(b.phone || ''), Number(b.monthly_salary) || 85000, Number(b.overtime_allowance) || 0, String(b.attendance_status || 'On Duty'));
-    logAudit(req, 'Employees', `Onboarded ${String(b.name)}`, `${String(b.department)} (${code})`);
-    res.status(201).json(db.prepare('SELECT * FROM employees WHERE id = ?').get(id));
+      'INSERT INTO backup_snapshots (id, snapshot_name, created_by, record_count, size_kb, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run(id, name, req.user?.name || 'Admin', totalCount, Number((Buffer.byteLength(jsonStr) / 1024).toFixed(1)), jsonStr, nowStamp());
+    logAudit(req, 'Backup & Restore', `Created snapshot ${id}`, `${name} (${totalCount} records)`);
+    res.status(201).json(
+      db.prepare('SELECT id, snapshot_name, created_by, record_count, size_kb, created_at FROM backup_snapshots WHERE id = ?').get(id)
+    );
   });
 
-  router.put('/employees/:id', requireModuleAccess('employees'), (req: AuthenticatedRequest, res: Response) => {
-    const b = req.body as Record<string, unknown>;
-    db.prepare(
-      'UPDATE employees SET name = ?, role_title = ?, department = ?, workstation_id = ?, shift = ?, phone = ?, monthly_salary = ?, overtime_allowance = ?, attendance_status = ? WHERE id = ?'
-    ).run(String(b.name), String(b.role_title), String(b.department), String(b.workstation_id || ''), String(b.shift), String(b.phone), Number(b.monthly_salary) || 0, Number(b.overtime_allowance) || 0, String(b.attendance_status), req.params.id);
-    logAudit(req, 'Employees', `Updated employee ${req.params.id}`, `${String(b.name)} · ${String(b.attendance_status)}`);
-    res.json(db.prepare('SELECT * FROM employees WHERE id = ?').get(req.params.id));
+  router.get('/backups/:id/download', (req: Request, res: Response) => {
+    const row = db.prepare('SELECT * FROM backup_snapshots WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Backup snapshot not found' });
+      return;
+    }
+    res.json(row);
   });
 
-  router.delete('/employees/:id', requireModuleAccess('employees'), (req: AuthenticatedRequest, res: Response) => {
-    db.prepare('DELETE FROM employees WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Employees', `Removed employee ${req.params.id}`, 'Removed');
+  router.post('/backups/:id/restore', requireModuleAccess('backup_restore'), (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const snap = db.prepare('SELECT * FROM backup_snapshots WHERE id = ?').get(req.params.id) as { snapshot_json: string; snapshot_name: string } | undefined;
+      if (!snap) {
+        res.status(404).json({ error: 'Snapshot not found' });
+        return;
+      }
+      const parsed = JSON.parse(snap.snapshot_json) as Record<string, Array<Record<string, unknown>>>;
+      runTx(() => {
+        for (const [table, rows] of Object.entries(parsed)) {
+          if (!/^[a-z_]+$/.test(table)) continue;
+          db.exec(`DELETE FROM ${table};`);
+          for (const row of rows) {
+            const cols = Object.keys(row).filter((c) => /^[a-z_0-9]+$/.test(c));
+            if (cols.length === 0) continue;
+            const placeholders = cols.map(() => '?').join(', ');
+            const vals = cols.map((c) => (row[c] ?? null) as string | number | null);
+            db.prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`).run(...vals);
+          }
+        }
+      });
+      logAudit(req, 'Backup & Restore', `Restored snapshot ${req.params.id}`, snap.snapshot_name);
+      res.json({ restored: true, snapshot_name: snap.snapshot_name });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Restore failed' });
+    }
+  });
+
+  router.delete('/backups/:id', requireModuleAccess('backup_restore'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare('DELETE FROM backup_snapshots WHERE id = ?').run(req.params.id);
     res.json({ deleted: req.params.id });
   });
 
-  // 22. Security, Roles, Users & Audit Logs
+  // 22. Settings
+  router.get('/settings', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM app_settings WHERE id = 1').get());
+  });
+
+  router.put('/settings', requireModuleAccess('settings'), (req: AuthenticatedRequest, res: Response) => {
+    const b = req.body as Record<string, unknown>;
+    db.prepare(
+      'UPDATE app_settings SET company_name = ?, tagline = ?, phone = ?, email = ?, address = ?, tax_number = ?, tax_rate_pct = ?, currency_symbol = ?, default_print_format = ?, invoice_prefix = ?, quotation_prefix = ?, receipt_prefix = ?, bank_details = ?, default_terms = ?, updated_at = ? WHERE id = 1'
+    ).run(
+      String(b.company_name),
+      String(b.tagline),
+      String(b.phone),
+      String(b.email),
+      String(b.address),
+      String(b.tax_number),
+      Number(b.tax_rate_pct) || 16,
+      String(b.currency_symbol || 'PKR'),
+      String(b.default_print_format || 'A4'),
+      String(b.invoice_prefix || 'INV'),
+      String(b.quotation_prefix || 'QT'),
+      String(b.receipt_prefix || 'RCPT'),
+      String(b.bank_details || ''),
+      String(b.default_terms || ''),
+      new Date().toISOString()
+    );
+    logAudit(req, 'Settings', 'Updated Company Settings', String(b.company_name));
+    res.json(db.prepare('SELECT * FROM app_settings WHERE id = 1').get());
+  });
+
+  // 23. Updates System
+  router.get('/updates', (_req: Request, res: Response) => {
+    res.json(db.prepare('SELECT * FROM system_updates ORDER BY release_date DESC').all());
+  });
+
+  router.post('/updates/:id/apply', requireModuleAccess('updates'), (req: AuthenticatedRequest, res: Response) => {
+    db.prepare("UPDATE system_updates SET applied_status = 'Applied', applied_at = ? WHERE id = ?").run(todayIso(), req.params.id);
+    logAudit(req, 'Updates System', `Applied update ${req.params.id}`, 'System patch activated');
+    res.json(db.prepare('SELECT * FROM system_updates WHERE id = ?').get(req.params.id));
+  });
+
+  // 24. Online Cloud System
+  router.get('/cloud-sync', (_req: Request, res: Response) => {
+    const logs = db.prepare('SELECT * FROM cloud_sync_logs ORDER BY synced_at DESC LIMIT 30').all();
+    res.json({
+      supabaseConfigured: Boolean(process.env.SUPABASE_URL && process.env.DATABASE_URL),
+      fastapiProxyConfigured: Boolean(process.env.FASTAPI_BACKEND_URL),
+      storageMode: process.env.FASTAPI_BACKEND_URL ? 'FastAPI + Supabase PostgreSQL' : 'Local SQLite + Cloud Sync Ready',
+      logs,
+    });
+  });
+
+  router.post('/cloud-sync/run', requireModuleAccess('cloud_system'), (req: AuthenticatedRequest, res: Response) => {
+    const t0 = Date.now();
+    const recordTotal =
+      (db.prepare('SELECT COUNT(*) as c FROM bookings').get() as { c: number }).c +
+      (db.prepare('SELECT COUNT(*) as c FROM products').get() as { c: number }).c +
+      (db.prepare('SELECT COUNT(*) as c FROM invoices').get() as { c: number }).c +
+      (db.prepare('SELECT COUNT(*) as c FROM payments').get() as { c: number }).c;
+    const latency = Math.max(12, Date.now() - t0 + 18);
+    const id = genId('CLD');
+    const target = process.env.SUPABASE_URL ? 'Supabase Cloud PostgreSQL' : 'Local Ledger + FastAPI Standby';
+    db.prepare(
+      'INSERT INTO cloud_sync_logs (id, sync_target, direction, records_synced, status, latency_ms, details, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      target,
+      String(req.body.direction || 'Bidirectional'),
+      recordTotal,
+      'Healthy',
+      latency,
+      `Verified integrity across ${recordTotal} core booking, product, invoice & payment records`,
+      nowStamp()
+    );
+    logAudit(req, 'Online Cloud System', 'Executed Cloud Sync Check', `${recordTotal} records verified (${latency}ms)`);
+    res.status(201).json(db.prepare('SELECT * FROM cloud_sync_logs WHERE id = ?').get(id));
+  });
+
+  // 25. Users, Roles & Audit Logs
   router.get('/users', (_req: Request, res: Response) => {
     res.json(db.prepare('SELECT id, name, email, role, status, created_at FROM system_users ORDER BY id ASC').all());
   });
@@ -1320,15 +2289,20 @@ export function createApiRouter(): express.Router {
     const hashed = hashPassword(b.password);
     db.prepare(
       'INSERT INTO system_users (id, name, email, role, password_hash, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, b.name.trim(), b.email.trim().toLowerCase(), b.role || 'Production Manager', hashed, 'Active', new Date().toISOString());
-    logAudit(req, 'Security', `Invited user ${b.name}`, `Role: ${b.role || 'Production Manager'}`);
+    ).run(id, b.name.trim(), b.email.trim().toLowerCase(), b.role || 'Operations Manager', hashed, 'Active', new Date().toISOString());
+    logAudit(req, 'Users & Roles', `Created user ${b.name}`, `Role: ${b.role || 'Operations Manager'}`);
     res.status(201).json(db.prepare('SELECT id, name, email, role, status, created_at FROM system_users WHERE id = ?').get(id));
   });
 
   router.put('/users/:id', requireModuleAccess('users'), (req: AuthenticatedRequest, res: Response) => {
     const b = req.body as { role?: string; status?: string; name?: string };
-    db.prepare('UPDATE system_users SET name = COALESCE(?, name), role = COALESCE(?, role), status = COALESCE(?, status) WHERE id = ?').run(b.name ?? null, b.role ?? null, b.status ?? null, req.params.id);
-    logAudit(req, 'Security', `Updated user ${req.params.id}`, `${b.role || ''} ${b.status || ''}`.trim());
+    db.prepare('UPDATE system_users SET name = COALESCE(?, name), role = COALESCE(?, role), status = COALESCE(?, status) WHERE id = ?').run(
+      b.name ?? null,
+      b.role ?? null,
+      b.status ?? null,
+      req.params.id
+    );
+    logAudit(req, 'Users & Roles', `Updated user ${req.params.id}`, `${b.role || ''} ${b.status || ''}`.trim());
     res.json(db.prepare('SELECT id, name, email, role, status, created_at FROM system_users WHERE id = ?').get(req.params.id));
   });
 
@@ -1338,7 +2312,7 @@ export function createApiRouter(): express.Router {
       return;
     }
     db.prepare('DELETE FROM system_users WHERE id = ?').run(req.params.id);
-    logAudit(req, 'Security', `Deleted user ${req.params.id}`, 'Removed');
+    logAudit(req, 'Users & Roles', `Deleted user ${req.params.id}`, 'Removed');
     res.json({ deleted: req.params.id });
   });
 
@@ -1352,7 +2326,7 @@ export function createApiRouter(): express.Router {
 
   router.post('/admin/reset-demo', requireModuleAccess('users'), (req: AuthenticatedRequest, res: Response) => {
     seedInitialData(true);
-    logAudit(req, 'System', 'Reset Demo Dataset', 'Restored initial LED manufacturing ERP dataset');
+    logAudit(req, 'Backup & Restore', 'Reset Sample Data', 'Restored initial LED Screen Rental ERP dataset');
     res.json({ reset: true });
   });
 

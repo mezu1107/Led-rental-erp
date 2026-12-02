@@ -1,6 +1,6 @@
-# LumenForge LED Manufacturing ERP — Python FastAPI Backend
+# Vision Tech — Python FastAPI Backend
 
-Standalone Python FastAPI backend designed for Supabase PostgreSQL across all 22 LED manufacturing ERP modules.
+Standalone Python FastAPI backend designed for Supabase PostgreSQL across all 22 Vision Tech LED Screen Rental ERP modules.
 
 ## Setup
 
@@ -15,9 +15,9 @@ Standalone Python FastAPI backend designed for Supabase PostgreSQL across all 22
    ```bash
    cp .env.example .env
    ```
-3. Run the schema migration (`backend/migrations/001_led_manufacturing_erp.sql`) inside your Supabase SQL Editor.
+3. Run the schema migration (`backend/migrations/002_led_rental_erp.sql`) inside your Supabase SQL Editor.
 4. Start FastAPI:
    ```bash
-   uvicorn app.main:app --reload --port 8000
+   uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}
    ```
-5. To route the Node/Vite frontend gateway to this standalone FastAPI server, set `FASTAPI_BACKEND_URL=http://localhost:8000` in your root environment.
+5. To route the Node/Vite gateway to this standalone FastAPI server, set `FASTAPI_BACKEND_URL=http://localhost:8000` in your root environment.

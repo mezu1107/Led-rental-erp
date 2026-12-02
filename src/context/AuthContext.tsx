@@ -8,19 +8,53 @@ export interface SessionUser {
   role: string;
 }
 
+export interface CompanySettings {
+  company_name: string;
+  tagline: string;
+  phone: string;
+  email: string;
+  address: string;
+  tax_number: string;
+  tax_rate_pct: number;
+  currency_symbol: string;
+  default_print_format: 'A4' | '80mm' | '58mm';
+  invoice_prefix: string;
+  quotation_prefix: string;
+  receipt_prefix: string;
+  bank_details: string;
+  default_terms: string;
+}
+
 export interface ToastItem {
   id: string;
   title: string;
   tone: 'success' | 'error' | 'info';
 }
 
+const DEFAULT_SETTINGS: CompanySettings = {
+  company_name: 'VisionTech LED Rentals Pvt. Ltd.',
+  tagline: 'Commercial LED Screen Hire, Stage Displays & AV Logistics',
+  phone: '+92-42-35781920',
+  email: 'billing@visiontech.pk',
+  address: 'Plot 18-B, Industrial AV Park, Gulberg III, Lahore',
+  tax_number: 'NTN-4198204-7',
+  tax_rate_pct: 16,
+  currency_symbol: 'PKR',
+  default_print_format: 'A4',
+  invoice_prefix: 'INV',
+  quotation_prefix: 'QT',
+  receipt_prefix: 'RCPT',
+  bank_details: 'Habib Bank Ltd · IBAN PK42HABB0019284710293847',
+  default_terms: '50% advance required to lock LED inventory dates.',
+};
+
 interface AuthContextValue {
   user: SessionUser | null;
   permissions: string[];
   adminClaimed: boolean;
   authLoading: boolean;
-  theme: 'light' | 'dark';
-  toggleTheme: () => void;
+  settings: CompanySettings;
+  refreshSettings: () => Promise<void>;
   toasts: ToastItem[];
   notify: (title: string, tone?: ToastItem['tone']) => void;
   dismissToast: (id: string) => void;
@@ -37,21 +71,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [permissions, setPermissions] = useState<string[]>([]);
   const [adminClaimed, setAdminClaimed] = useState(true);
   const [authLoading, setAuthLoading] = useState(true);
+  const [settings, setSettings] = useState<CompanySettings>(DEFAULT_SETTINGS);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    if (typeof window === 'undefined') return 'light';
-    return window.localStorage.getItem('theme') === 'dark' ? 'dark' : 'light';
-  });
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', theme === 'dark');
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem('theme', theme);
-    }
-  }, [theme]);
-
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+    document.documentElement.classList.remove('dark');
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -64,6 +88,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3600);
+  }, []);
+
+  const refreshSettings = useCallback(async () => {
+    try {
+      const s = await apiRequest<CompanySettings>('/settings');
+      if (s && s.company_name) setSettings(s);
+    } catch {
+      // keep defaults if not logged in yet
+    }
   }, []);
 
   useEffect(() => {
@@ -86,9 +119,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(res.user);
       setPermissions(res.permissions);
       setAdminClaimed(true);
+      void refreshSettings();
       notify(`Workspace claimed and signed in as ${res.user.name}`);
     },
-    [notify]
+    [notify, refreshSettings]
   );
 
   const login = useCallback(
@@ -103,9 +137,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setAuthToken(res.token);
       setUser(res.user);
       setPermissions(res.permissions);
+      void refreshSettings();
       notify(`Signed in as ${res.user.name} (${res.user.role})`);
     },
-    [notify]
+    [notify, refreshSettings]
   );
 
   const logout = useCallback(() => {
@@ -127,8 +162,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         permissions,
         adminClaimed,
         authLoading,
-        theme,
-        toggleTheme,
+        settings,
+        refreshSettings,
         toasts,
         notify,
         dismissToast,

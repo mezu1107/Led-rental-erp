@@ -2,27 +2,25 @@ from fastapi import HTTPException, status
 
 ROLE_PERMISSIONS: dict[str, list[str]] = {
     "Super Admin": ["*"],
-    "Production Manager": [
-        "dashboard", "products", "categories", "bom", "workstations",
-        "manufacturing", "work_orders", "quality", "wastage",
-        "warehouse", "raw_materials", "stock_movements", "employees", "reports",
+    "Operations Manager": [
+        "dashboard", "bookings", "clients", "leads", "products", "inventory",
+        "trips", "vehicle_maintenance", "staff", "quotations", "invoices",
+        "printing", "reports",
     ],
-    "Inventory Manager": [
-        "dashboard", "products", "raw_materials", "warehouse",
-        "stock_movements", "suppliers", "purchase_orders", "wastage", "reports",
+    "POS & Sales Officer": [
+        "dashboard", "pos", "bookings", "clients", "leads", "products",
+        "inventory", "quotations", "invoices", "payments", "printing",
     ],
-    "QC Inspector": [
-        "dashboard", "products", "manufacturing", "work_orders",
-        "quality", "wastage", "reports",
+    "Finance & Accounts": [
+        "dashboard", "clients", "payments", "vouchers", "event_expenses",
+        "monthly_expenses", "salaries", "quotations", "invoices", "reports",
+        "printing", "excel_backup",
     ],
-    "Sales Officer": [
-        "dashboard", "products", "categories", "customers",
-        "quotations", "sales_orders", "pos", "invoices", "reports",
+    "Fleet & Logistics": [
+        "dashboard", "bookings", "products", "inventory", "trips",
+        "vehicle_maintenance", "event_expenses", "printing",
     ],
-    "Accountant": [
-        "dashboard", "customers", "invoices", "payments", "expenses",
-        "suppliers", "purchase_orders", "employees", "reports", "audit_logs",
-    ],
+    "HR & Payroll": ["dashboard", "staff", "salaries", "event_expenses", "reports"],
 }
 
 

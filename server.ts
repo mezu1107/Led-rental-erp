@@ -7,6 +7,10 @@ import { createApiRouter } from './server/routes.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const FASTAPI_BACKEND_URL = process.env.FASTAPI_BACKEND_URL?.trim();
+const CORS_ORIGINS = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
 
 async function startServer(): Promise<void> {
   initializeDatabase();
@@ -14,6 +18,23 @@ async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '2mb' }));
+
+  // CORS support for separated Vercel Frontend -> Railway Backend deployments
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && (CORS_ORIGINS.length === 0 || CORS_ORIGINS.includes(origin) || CORS_ORIGINS.includes('*'))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   // Optional proxy to standalone Python FastAPI server when FASTAPI_BACKEND_URL is configured
   if (FASTAPI_BACKEND_URL) {
@@ -57,14 +78,29 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const indexHtmlPath = path.join(distDir, 'index.html');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.get('*', (req, res) => {
+      const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+      const host = req.get('host');
+      const origin = (process.env.APP_URL || (host ? `${proto}://${host}` : '')).replace(/\/+$/, '');
+      if (origin && fs.existsSync(indexHtmlPath)) {
+        const html = fs
+          .readFileSync(indexHtmlPath, 'utf8')
+          .replace(/content="\/og-preview\.jpg"/g, `content="${origin}/og-preview.jpg"`)
+          .replace(
+            '</head>',
+            `    <meta property="og:url" content="${origin}${req.originalUrl}" />\n    <link rel="canonical" href="${origin}${req.originalUrl}" />\n  </head>`
+          );
+        res.type('html').send(html);
+        return;
+      }
+      res.sendFile(indexHtmlPath);
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`LumenForge LED Manufacturing ERP listening on http://0.0.0.0:${PORT}`);
+    console.log(`Vision Tech ERP listening on http://0.0.0.0:${PORT}`);
   });
 }
 

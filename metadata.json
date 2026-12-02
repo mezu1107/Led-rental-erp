@@ -1,6 +1,6 @@
 {
   "name": "LumenForge LED Manufacturing ERP",
   "description": "Production-ready 22-module LED Manufacturing ERP with FastAPI + Supabase architecture, BOM, SMT work orders, QC inspections, warehouse stock, procurement, sales, and financial analytics.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -8,13 +8,13 @@ interface PageHeaderProps {
 
 export function PageHeader({ title, subtitle, actions }: PageHeaderProps) {
   return (
-    <div className="flex flex-col gap-3 border-b border-[var(--border)] bg-[var(--card)] px-4 py-4 sm:flex-row sm:items-center sm:justify-between md:px-6">
+    <div className="no-print glass-surface flex flex-col gap-3 border-b px-4 py-4 sm:flex-row sm:items-center sm:justify-between md:px-6">
       <div className="min-w-0">
-        <h1 className="font-display text-xl font-semibold tracking-tight text-[var(--foreground)]">
+        <h1 className="font-display text-xl font-semibold tracking-tight text-[#172554]">
           {title}
         </h1>
         {subtitle && (
-          <p className="mt-0.5 text-sm text-[var(--muted-foreground)]">{subtitle}</p>
+          <p className="mt-0.5 text-xs sm:text-sm text-[var(--muted-foreground)]">{subtitle}</p>
         )}
       </div>
       {actions && (

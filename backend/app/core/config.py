@@ -4,7 +4,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    app_name: str = "LumenForge LED Manufacturing ERP API"
+    app_name: str = "Vision Tech ERP API"
     environment: str = "development"
     port: int = 8000
 
