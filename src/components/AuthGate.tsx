@@ -4,8 +4,8 @@ import { useAuth } from '../context/AuthContext';
 
 export function AuthGate() {
   const { adminClaimed, authLoading, claimAdmin, login } = useAuth();
-  const [name, setName] = useState('Danish Raza');
-  const [email, setEmail] = useState('danish.raza@visiontech.pk');
+  const [name, setName] = useState('AM Super Admin');
+  const [email, setEmail] = useState('admin@am.com');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');

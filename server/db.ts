@@ -21,6 +21,7 @@ export function hashPassword(password: string, existingSalt?: string): string {
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash || !storedHash.includes(':')) return false;
   const [salt, key] = storedHash.split(':');
   if (!salt || !key) return false;
   const derived = crypto.scryptSync(password, salt, 64);
@@ -481,15 +482,9 @@ export function seedInitialData(forceReset = false): void {
   const now = new Date().toISOString();
   const userCount = db.prepare('SELECT COUNT(*) as cnt FROM system_users').get() as { cnt: number };
   if (userCount.cnt === 0) {
-    const placeholderHash = hashPassword(crypto.randomBytes(24).toString('hex'));
-    const insertUser = db.prepare(
+    db.prepare(
       'INSERT INTO system_users (id, name, email, role, password_hash, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    );
-    insertUser.run('USR-001', 'Danish Raza', 'danish.raza@visiontech.pk', 'Super Admin', placeholderHash, 'Active', now);
-    insertUser.run('USR-002', 'Usman Tariq', 'usman.tariq@visiontech.pk', 'Operations Manager', placeholderHash, 'Active', now);
-    insertUser.run('USR-003', 'Zara Qureshi', 'zara.qureshi@visiontech.pk', 'POS & Sales Officer', placeholderHash, 'Active', now);
-    insertUser.run('USR-004', 'Sana Farooq', 'sana.farooq@visiontech.pk', 'Finance & Accounts', placeholderHash, 'Active', now);
-    insertUser.run('USR-005', 'Kamran Malik', 'kamran.malik@visiontech.pk', 'Fleet & Logistics', placeholderHash, 'Active', now);
+    ).run('USR-001', 'AM Super Admin', 'admin@am.com', 'Super Admin', '', 'Active', now);
   }
 
   const settingsCount = db.prepare('SELECT COUNT(*) as cnt FROM app_settings').get() as { cnt: number };
@@ -770,7 +765,7 @@ export function seedInitialData(forceReset = false): void {
   const insertAudit = db.prepare(
     'INSERT INTO audit_logs (id, timestamp, actor_name, actor_role, module, action, details) VALUES (?, ?, ?, ?, ?, ?, ?)'
   );
-  insertAudit.run('AUD-01', '2026-12-02 09:15', 'Danish Raza', 'Super Admin', 'Bookings', 'Dispatched BK-2026-301', 'Allocated 48 × P2.5 cabinets & 2 × VX1000 processors to Royal Palm');
+  insertAudit.run('AUD-01', '2026-12-02 09:15', 'AM Super Admin', 'Super Admin', 'Bookings', 'Dispatched BK-2026-301', 'Allocated 48 × P2.5 cabinets & 2 × VX1000 processors to Royal Palm');
   insertAudit.run('AUD-02', '2026-12-01 17:15', 'Zara Qureshi', 'POS & Sales Officer', 'POS', 'Completed POS-2026-1001', 'Counter rental checkout for SoundWave Concert Touring (PKR 20,880)');
   insertAudit.run('AUD-03', '2026-11-29 14:30', 'Sana Farooq', 'Finance & Accounts', 'Payments', 'Verified RCPT-2026-401', 'Received PKR 520,000 advance on INV-2026-901');
 }

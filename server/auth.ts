@@ -129,11 +129,12 @@ export function claimAdminPassword(password: string, name?: string, email?: stri
     throw new Error('Super Admin credentials have already been claimed.');
   }
   const hashed = hashPassword(trimmed);
-  const targetEmail = (email?.trim() || 'danish.raza@visiontech.pk').toLowerCase();
-  const targetName = name?.trim() || 'Danish Raza';
+  const targetEmail = (email?.trim() || process.env.ERP_ADMIN_EMAIL || 'admin@am.com').toLowerCase();
+  const targetName = name?.trim() || 'AM Super Admin';
+  db.prepare('DELETE FROM system_users WHERE id != ?').run('USR-001');
   db.prepare(
-    'UPDATE system_users SET name = ?, email = ?, password_hash = ?, status = ? WHERE id = ?'
-  ).run(targetName, targetEmail, hashed, 'Active', 'USR-001');
+    'INSERT OR REPLACE INTO system_users (id, name, email, role, password_hash, status, created_at) VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT created_at FROM system_users WHERE id = ?), ?))'
+  ).run('USR-001', targetName, targetEmail, 'Super Admin', hashed, 'Active', 'USR-001', new Date().toISOString());
   db.prepare('UPDATE auth_config SET admin_claimed = 1, updated_at = ? WHERE id = 1').run(
     new Date().toISOString()
   );
@@ -143,11 +144,14 @@ export function claimAdminPassword(password: string, name?: string, email?: stri
 export function authenticateCredentials(email: string, password: string): AuthUser | null {
   const cleanEmail = email.trim().toLowerCase();
   const envPass = process.env.ERP_ADMIN_PASSCODE?.trim();
-  if (envPass && (cleanEmail === 'danish.raza@visiontech.pk' || cleanEmail === 'admin@visiontech.pk')) {
-    if (password === envPass) {
+  const envEmail = (process.env.ERP_ADMIN_EMAIL || 'admin@am.com').trim().toLowerCase();
+  if (envPass && cleanEmail === envEmail) {
+    const givenDigest = crypto.createHash('sha256').update(password).digest();
+    const expectedDigest = crypto.createHash('sha256').update(envPass).digest();
+    if (crypto.timingSafeEqual(givenDigest, expectedDigest)) {
       return {
         id: 'USR-001',
-        name: 'Danish Raza',
+        name: 'AM Super Admin',
         email: cleanEmail,
         role: 'Super Admin',
       };

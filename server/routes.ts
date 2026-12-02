@@ -2275,7 +2275,7 @@ export function createApiRouter(): express.Router {
   });
 
   // 25. Users, Roles & Audit Logs
-  router.get('/users', (_req: Request, res: Response) => {
+  router.get('/users', requireModuleAccess('users'), (_req: Request, res: Response) => {
     res.json(db.prepare('SELECT id, name, email, role, status, created_at FROM system_users ORDER BY id ASC').all());
   });
 
@@ -2320,7 +2320,7 @@ export function createApiRouter(): express.Router {
     res.json(ROLE_PERMISSIONS);
   });
 
-  router.get('/audit-logs', (_req: Request, res: Response) => {
+  router.get('/audit-logs', requireModuleAccess('users'), (_req: Request, res: Response) => {
     res.json(db.prepare('SELECT * FROM audit_logs ORDER BY timestamp DESC, id DESC LIMIT 200').all());
   });
 
